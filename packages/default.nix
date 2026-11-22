@@ -123,13 +123,13 @@ in
           );
 
       # nixpkgs' Bolt (native Jagex-account launcher; it downloads the RS3
-      # client itself) with RS3 switched on. Upstream gates RS3 behind
-      # `enableRS3` and marks that variant broken, because the client Bolt
-      # runs -- the `runescape` binary from Jagex's runescape-launcher deb --
-      # NEEDs libssl.so.1.1 + libcrypto.so.1.1 (readelf, 2.2.12, 2026-10-20)
-      # and unstable has dropped openssl_1_1. Stable still carries it, so it
-      # is added to the FHS env here and the broken flag -- which flags
-      # exactly that missing library -- goes with it.
+      # client itself) with the RS3 client's libraries added. Upstream ships
+      # Bolt without them (its `enableRS3` flag was removed outright in the
+      # 2026-11-21 unstable, replaced by the `extraPkgs` hook used here),
+      # because the client Bolt runs -- the `runescape` binary from Jagex's
+      # runescape-launcher deb -- NEEDs libssl.so.1.1 + libcrypto.so.1.1
+      # (readelf, 2.2.12, 2026-10-20) and unstable has dropped openssl_1_1.
+      # Stable still carries it, so it is added to the FHS env from there.
       #
       # The insecure permit is scoped to this one use rather than a
       # system-wide permittedInsecurePackages: the EOL OpenSSL is reachable
@@ -138,14 +138,14 @@ in
       # is then Jagex shipping a client built against OpenSSL 3.
       #
       # gtk2 gets the same scoped treatment: the RS3 client links it too,
-      # which is why upstream adds `gtk2-x11` under `enableRS3`, and unstable
-      # marked gtk2 broken (seen in the 2026-11-06 bump) as a removal notice
-      # -- it still builds; nixpkgs#410814, gone before NixOS 27.05. Only
-      # Bolt's copy has the flag stripped, so no other package can pick gtk2
-      # up unannounced. It is unstable's gtk2, not stable's, on purpose:
-      # stable's would bring its own glib/pango/cairo into a process that
-      # already loads unstable's. When unstable deletes gtk2 this stops
-      # evaluating -- the fix is then Jagex dropping gtk2 from the client.
+      # and unstable marked gtk2 broken (seen in the 2026-11-06 bump) as a
+      # removal notice -- it still builds; nixpkgs#410814, gone before NixOS
+      # 27.05. Only Bolt's copy has the flag stripped, so no other package
+      # can pick gtk2 up unannounced. It is unstable's gtk2 (the `pkgs` that
+      # `extraPkgs` is handed), not stable's, on purpose: stable's would
+      # bring its own glib/pango/cairo into a process that already loads
+      # unstable's. When unstable deletes gtk2 this stops evaluating -- the
+      # fix is then Jagex dropping gtk2 from the client.
       #
       # From the unstable base for the version: Bolt's plugin library hooks
       # the client's renderer, and stable's 0.21.1 predates the two engine
@@ -159,24 +159,15 @@ in
           });
           unbreakGtk2 =
             p:
-            if lib.getName p == "gtk+" then
-              p.overrideAttrs (o: {
-                meta = removeAttrs o.meta [ "problems" ];
-              })
-            else
-              p;
+            p.overrideAttrs (o: {
+              meta = removeAttrs o.meta [ "problems" ];
+            });
         in
         prev.bolt-launcher.override {
-          enableRS3 = true;
-          buildFHSEnv =
-            args:
-            prev.buildFHSEnv (
-              args
-              // {
-                targetPkgs = pkgs: map unbreakGtk2 (args.targetPkgs pkgs) ++ [ openssl_1_1 ];
-                meta = removeAttrs args.meta [ "problems" ];
-              }
-            );
+          extraPkgs = pkgs: [
+            (unbreakGtk2 pkgs.gtk2-x11)
+            openssl_1_1
+          ];
         };
     };
 }
