@@ -51,6 +51,10 @@ HIGH = 16 * GIB
 # main() run in-process instead of via Popen.
 os.environ.update(
     KX_SEM_POOL=str(POOL),
+    # No machine-idle term: the CPU gate must not admit or hold these
+    # synthetic jobs on what the real test host is doing. (The synthetic pool
+    # has no cpu.stat, so the quota term is absent too -> CPU reads NO SIGNAL.)
+    KX_SEM_PROC_STAT=str(BASE / "no-proc-stat"),
     KX_BUILD_SEM_DIR=str(SEM),
     KX_SEM_MAX_SLOTS="16",
     KX_SEM_CEIL="8",
@@ -547,6 +551,80 @@ PMU.mkdir()
 (PMU / "memory.high").write_text("max")
 check("memory.high=max is still no pool signal at all",
       bsc.read_pool_mem(PMU), None)
+
+
+# --- CpuMeter: CPU room from fixture counters --------------------------------
+# Room = min(pool quota - pool usage rate, machine idle rate), over the window.
+# Fixture counters with an injected clock: hz=100, a 12-core quota.
+CPM = BASE / "cpu-pool"
+CPM.mkdir()
+STAT = BASE / "cpu-proc-stat"
+
+
+def cpu_counters(pool_s=None, idle_ticks=None, quota="2400000 200000"):
+    if pool_s is None:
+        (CPM / "cpu.stat").unlink(missing_ok=True)
+    else:
+        (CPM / "cpu.stat").write_text(
+            f"usage_usec {int(pool_s * 1e6)}\nuser_usec 0\nsystem_usec 0\n")
+    (CPM / "cpu.max").write_text(f"{quota}\n")
+    if idle_ticks is None:
+        STAT.unlink(missing_ok=True)
+    else:
+        # user nice system idle iowait ...: idle and iowait both count, split
+        # here so a meter reading only `idle` would come out short.
+        STAT.write_text(f"cpu  500 0 300 {idle_ticks - 40} 40 0 0 0 0 0\n"
+                        "cpu0 1 0 1 1 0 0 0 0 0 0\n")
+
+
+m = bsc.CpuMeter(CPM, window=10.0, stat_path=STAT, hz=100)
+cpu_counters(pool_s=1000.0, idle_ticks=50_000)
+check("cpu: the first reading is no signal (a rate needs two)",
+      m.sample(0.0), None)
+# Over 10 s: the pool used 90 s of CPU (9 cores of 12 -> 3.0 spare quota) and
+# the machine idled 1500 ticks = 15 s (1.5 cores). The machine is the tighter.
+cpu_counters(pool_s=1090.0, idle_ticks=51_500)
+check("cpu: room is the tighter of quota-left and machine-idle",
+      round(m.sample(10.0), 2), 1.5)
+# A roomy machine with the pool pressing its quota: the quota term binds.
+cpu_counters(pool_s=1205.0, idle_ticks=56_500)   # +115 s pool, +50 s idle
+check("cpu: a pool at its quota binds even on an idle-ish machine",
+      round(m.sample(20.0), 2), 0.5)
+# The window: with samples at 0/10/20/30, a reading at 30 spans 20 -> 30,
+# not 0 -> 30.
+cpu_counters(pool_s=1245.0, idle_ticks=61_500)   # +40 s pool, +50 s idle
+check("cpu: the rate spans the window, not all of history",
+      round(m.sample(30.0), 2), 5.0)
+
+m = bsc.CpuMeter(CPM, window=10.0, stat_path=STAT, hz=100)
+cpu_counters(pool_s=1000.0, idle_ticks=50_000, quota="max")
+m.sample(0.0)
+cpu_counters(pool_s=1150.0, idle_ticks=52_000, quota="max")
+check("cpu: an unlimited quota leaves the machine-idle term alone",
+      round(m.sample(10.0), 2), 2.0)
+
+m = bsc.CpuMeter(CPM, window=10.0, stat_path=STAT, hz=100)
+cpu_counters(pool_s=1000.0, idle_ticks=None)
+m.sample(0.0)
+cpu_counters(pool_s=1100.0, idle_ticks=None)
+check("cpu: no /proc/stat still judges by the quota term",
+      round(m.sample(10.0), 2), 2.0)
+
+m = bsc.CpuMeter(CPM, window=10.0, stat_path=STAT, hz=100)
+cpu_counters(pool_s=None, idle_ticks=None)
+m.sample(0.0)
+check("cpu: nothing readable is no signal",
+      m.sample(10.0), None)
+
+m = bsc.CpuMeter(CPM, window=10.0, stat_path=STAT, hz=100)
+cpu_counters(pool_s=5000.0, idle_ticks=50_000)
+m.sample(0.0)
+cpu_counters(pool_s=10.0, idle_ticks=51_000)    # pool cgroup recreated
+check("cpu: a counter going backwards is no signal, not negative usage",
+      m.sample(10.0), None)
+cpu_counters(pool_s=70.0, idle_ticks=61_000)    # +60 s pool, +100 s idle
+check("...and the meter recovers on the next interval",
+      round(m.sample(20.0), 2), 6.0)
 
 
 summary(cleanup_dir=BASE, extra_on_fail=dump_log)

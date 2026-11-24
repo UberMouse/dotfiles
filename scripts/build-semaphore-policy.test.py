@@ -47,7 +47,8 @@ def st(allowed=4, mark=0, last_up=0.0, last_growth=0.0,
 
 
 def inp(now=1000.0, psi10=0.0, psi60=0.0, cur=1.0, high=16.0, pool=True,
-        occupied=0, resident=0, fleet=None, avail=None, desk=0.0, cache=None):
+        occupied=0, resident=0, fleet=None, avail=None, desk=0.0, cache=None,
+        cpu=None):
     """Inputs with pool sizes in GiB; pool=False means the pool is unreadable.
 
     NOTE the default `now` of 1000.0 against the default clocks of 0.0: dwell
@@ -75,6 +76,10 @@ def inp(now=1000.0, psi10=0.0, psi60=0.0, cur=1.0, high=16.0, pool=True,
     still reaches the floor on the headroom term alone, which is what those
     cases assert. Note `cur` is NET of this, so the raw charge the kernel
     throttles against is cur + cache.
+
+    `cpu` is CPU room in cores (CpuMeter's reading), or None for "no signal"
+    -- the default, so every case written before the CPU gate existed is
+    judged on memory and stalls alone, exactly as it was written.
     """
     pool_mem = (int(cur * GIB), int(high * GIB)) if pool else None
     untracked = None if fleet is None else int(fleet * GIB)
@@ -83,7 +88,7 @@ def inp(now=1000.0, psi10=0.0, psi60=0.0, cur=1.0, high=16.0, pool=True,
     return bsc.Inputs(now, psi10, psi60, pool_mem, occupied, resident,
                       untracked, pool_cache=pool_cache,
                       mem_available=mem_available,
-                      desktop_psi10=desk)
+                      desktop_psi10=desk, cpu_room=cpu)
 
 
 def tags(d):
@@ -678,6 +683,44 @@ d = bsc.decide(st(allowed=4, mark=2),
                CFG)
 check("missing pool reads as calm", d.healthy, True)
 check("missing pool does not tighten", d.state.allowed, 4)
+
+# --- The load test, CPU half ----------------------------------------------
+
+# Two jobs' worth of cores must be free (2 x 1.25 = 2.5) for a new admission.
+# Memory roomy and PSI calm in every case here, so CPU is the only thing that
+# can refuse -- the 2026-11-24 shape: eight typechecks past the pool's quota
+# while memory read calm.
+need = CFG.grant_cpu_jobs * CFG.job_cores
+d = bsc.decide(st(allowed=8, mark=6), inp(occupied=4, cpu=1.0), CFG)
+check("cpu: held when the box has less than two jobs of cores", d.target, 4)
+check("cpu: reports unhealthy", d.healthy, False)
+check("cpu: holding is not tightening", d.state.allowed, 8)
+check("cpu: the mark follows the running set down", d.state.mark, 4)
+check("cpu: hold line names the cpu shortfall",
+      f"cpu_room=1.0<{need:.1f}cores" in (d.hold or ""), True)
+check("cpu: residents wait on it too (published health)",
+      d.published_healthy, False)
+d = bsc.decide(st(allowed=8, mark=4), inp(occupied=4, cpu=need), CFG)
+check("cpu: exactly two jobs of room admits", d.healthy, True)
+d = bsc.decide(st(allowed=8, mark=4), inp(occupied=4, cpu=None), CFG)
+check("cpu: no signal passes the cpu half", d.healthy, True)
+
+# A restart batch is sized to the CPU room, one job of slack in hand, like
+# memory. Roomy (8.0 cores -> 5 more), the free-slot burst of 2 binds; at 3.0
+# cores -> int(2.4) - 1 = 1 more, BELOW the burst, so only the cpu bound can
+# produce that 3.
+d = bsc.decide(st(allowed=8, mark=8), inp(occupied=2, cpu=8.0), CFG)
+check("cpu: a roomy box leaves the burst cap binding", d.target, 4)
+d = bsc.decide(st(allowed=8, mark=8), inp(occupied=2, cpu=3.0), CFG)
+check("cpu: a tighter box offers one at a time", d.target, 3)
+# ...and the tighter of the two absorbable bounds wins.
+d = bsc.decide(st(allowed=8, mark=8), inp(cur=13.0, occupied=2, cpu=8.0), CFG)
+check("cpu: memory's batch bound still applies when cpu is roomy", d.target, 3)
+
+# A saturated box never stops builds outright: with nothing running, the floor
+# still admits one, whatever the CPU reads.
+d = bsc.decide(st(allowed=4, mark=0), inp(occupied=0, cpu=0.0), CFG)
+check("cpu: the floor still admits one when no build runs", d.target, 1)
 
 # --- Fail-open on missing occupancy ----------------------------------------
 

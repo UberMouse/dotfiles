@@ -234,6 +234,14 @@ Traps when diagnosing it:
     state file goes on publishing its last plausible value. Asserted in
     `build-semaphore-controller.test.py`.
 
+- **The load test has THREE halves: memory, stall PSI, and CPU (since
+  2026-11-24).** CPU room is the smaller of the pool's unused quota and the
+  machine's idle cores (`CpuMeter`, read live — no core count is copied
+  anywhere), and admission needs two jobs' worth (`job_cores`) of it. It HOLDS
+  admission and never tightens `allowed`, because CPU saturation clears as jobs
+  finish. Before it, the memory-derived ceiling let eight typechecks plus the
+  fleet past the whole quota while memory PSI read calm. A HOLD line naming
+  `cpu_room=` is that gate working, not a stuck semaphore.
 - **Held-back ≠ in-use.** A slot the controller is withholding and a slot a job
   occupies are both just `flock` failures — indistinguishable from outside. Do
   NOT probe with `flock` and conclude anything; probing also corrupts a running

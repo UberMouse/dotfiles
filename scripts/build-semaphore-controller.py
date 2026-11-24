@@ -274,6 +274,12 @@ POOL = Path(
     )
 )
 
+# The machine-idle term of CpuMeter. Overridable like POOL, because the
+# machinery suite runs the real main() on a real (busy) host: read live, the
+# CPU gate would admit or hold its synthetic jobs on whatever the test
+# machine happened to be doing.
+PROC_STAT = os.environ.get("KX_SEM_PROC_STAT", "/proc/stat")
+
 # The graphical session scope, for the DESKTOP term of the self-inflicted test.
 # Overridable exactly like POOL so the policy can be exercised against a
 # synthetic memory.pressure; when the override is set it is used verbatim,
@@ -347,8 +353,10 @@ class Config:
     # Total slot files created. The ceiling can never exceed this.
     max_slots: int = 16
     # Never admit more than this many heavy jobs at once, however calm the box
-    # looks. Originally 12, to match the pool's CPUQuota=1200% -- but cores were
-    # never the binding resource here. Sizing by the one that is:
+    # looks. Originally 12, to match the pool's CPUQuota=1200% -- but cores are
+    # not what sizes the CEILING; they bind TICK BY TICK instead, and are gated
+    # there (the CPU half of the load test, see job_cores). Sizing the ceiling
+    # by memory:
     #
     #     (pool memory.high - untracked tenants) / job_bytes
     #
@@ -516,6 +524,30 @@ class Config:
     # gate to the worst case would hold admission shut through the pool states
     # the median job passes through comfortably.
     job_bytes: int = 1610612736
+    # THE LOAD TEST, part three: CPU. Admit another job only while the box has
+    # grant_cpu_jobs x job_cores of CPU nobody is using -- where "room" is the
+    # SMALLER of the pool's unused quota and the machine's idle cores (see
+    # CpuMeter). Memory and stalls were the only gates until 2026-11-24, on the
+    # premise in `ceil`'s note that cores never bind -- and they do: the
+    # memory-derived ceiling admits eight typechecks at ~1.1 cores each beside
+    # a 3-4 core agents fleet, past the pool's whole quota, and every
+    # interactive thing on the box (agent sessions in the pool, the desktop
+    # beside it) crawled while memory PSI read calm and admission stayed open.
+    # Two jobs' worth, like grant_headroom_jobs, so admission stops one job
+    # short of saturation rather than at it. It holds admission rather than
+    # tightening `allowed`: CPU saturation clears as jobs finish, so the gate
+    # reopens on the next tick that has room -- no dwell to wait out.
+    #
+    # job_cores is the median gated job's CPU, measured 2026-11-24 from top
+    # over live heft typechecks (0.7-1.25 cores each, ~1.1 typical, bursts to
+    # ~2.5 for a multi-process one). Like job_bytes, the middle, not the worst
+    # case.
+    job_cores: float = 1.25
+    grant_cpu_jobs: float = 2.0
+    # Seconds of history CpuMeter averages over. Two control intervals: long
+    # enough that one job's GC burst does not shut the gate, short enough that
+    # a phase boundary (several jobs finishing together) reopens it quickly.
+    cpu_window: float = 10.0
     # Minimum seconds between two HOLD log lines. The gate engages on most ticks
     # of a busy period and logging each one would bury the decisions.
     hold_log_every: float = 30.0
@@ -667,10 +699,18 @@ def read_pool_mem(path):
 # read of the whole slice discounted them as fleet. Measured 2026-09-30: ~6G of
 # node workers in transient through a 60%-full-PSI stall, subtracted from both
 # sides of high_frac (so the predictive signal never saw them) and from
-# build_share (so they argued FOR the self-inflicted exemption). The sweep runs
-# only off the NORMAL path, so a worker counts as build memory from the first
-# pressured tick onward -- until then it sits in fleet and is discounted, as
-# before. Unswept, that is the old behaviour; swept, it is the conservative one.
+# build_share (so they argued FOR the self-inflicted exemption).
+#
+# THE SWEEP ALONE NEVER FIXED THIS, because cgroup v2 never migrates a memory
+# charge: a worker swept into transient leaves everything it had already
+# allocated billed to fleet, and the sweep runs only off the NORMAL path, at
+# most every 30 s, on workers already over 128 MB. Measured 2026-11-24: a
+# transient leaf charged 0.31G for 4.33G resident, fleet 15G against 6.5G of
+# its own processes -- and since October the predictive tighten fired 5 times
+# in ~2,786. So kx-build-slot now moves each GATED job into its transient leaf
+# before it starts (ACCOUNTING HOME in its header), and its memory is charged
+# there from the first page. What still lands here is agent tool work that
+# never calls kx-build-slot -- discounted as fleet until a sweep, as before.
 UNTRACKED_SUBPATH = os.environ.get(
     "KX_SEM_UNTRACKED", "worktrees-agents.slice/fleet"
 )
@@ -705,6 +745,90 @@ def read_mem_available(path="/proc/meminfo"):
             except (IndexError, ValueError):
                 return None
     return None
+
+
+class CpuMeter:
+    """CPU ROOM, in cores, averaged over `window` seconds: the smaller of
+
+      * the pool's unused QUOTA -- cpu.max quota/period minus the pool's own
+        usage rate (cpu.stat usage_usec). Read live every tick, never copied
+        from cgroups.nix, so a quota change needs no edit here; and
+      * the MACHINE's idle cores -- /proc/stat idle+iowait. The pool's quota
+        leaves a few cores outside it, but the desktop, the kernel's reclaim
+        and zram work, and nix-daemon all spend those, so a pool under its
+        quota on a box with nothing idle is still a box with no room.
+
+    Either term alone is enough to judge by, so a missing one is skipped; with
+    both missing -- or on the first tick, or after a counter went BACKWARDS (the
+    pool cgroup recreated) -- the answer is None, NO SIGNAL, which decide()
+    reads as a passing CPU gate, the same fail-open as unreadable memory.
+
+    Stateful by necessity -- a rate needs two readings -- which is why it lives
+    here in main()'s reach and decide() only ever sees the number.
+    """
+
+    def __init__(self, pool, window, stat_path="/proc/stat", hz=None):
+        self.pool = Path(pool)
+        self.window = window
+        self.stat_path = Path(stat_path)
+        self.hz = hz or os.sysconf("SC_CLK_TCK")
+        self.samples = collections.deque()
+
+    def _pool_seconds(self):
+        try:
+            for line in (self.pool / "cpu.stat").read_text().splitlines():
+                key, _, val = line.partition(" ")
+                if key == "usage_usec":
+                    return int(val) / 1e6
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def _quota_cores(self):
+        try:
+            quota, period = (self.pool / "cpu.max").read_text().split()[:2]
+            return None if quota == "max" else int(quota) / int(period)
+        except (OSError, ValueError, ZeroDivisionError):
+            return None
+
+    def _idle_seconds(self):
+        try:
+            for line in self.stat_path.read_text().splitlines():
+                if line.startswith("cpu "):
+                    f = line.split()
+                    # user nice system IDLE IOWAIT ...: an iowait core is idle.
+                    return (int(f[4]) + int(f[5])) / self.hz
+        except (OSError, ValueError, IndexError):
+            pass
+        return None
+
+    def sample(self, now):
+        """Take this tick's reading; return the room in cores, or None."""
+        cur = (now, self._pool_seconds(), self._idle_seconds())
+        self.samples.append(cur)
+        # Keep exactly one sample at or beyond the window's edge, so the rate
+        # always spans at least `window` once enough history exists.
+        while len(self.samples) > 2 and now - self.samples[1][0] >= self.window:
+            self.samples.popleft()
+        if len(self.samples) < 2:
+            return None
+        t0, pool0, idle0 = self.samples[0]
+        dt = now - t0
+        if dt <= 0:
+            return None
+        terms = []
+        quota = self._quota_cores()
+        if quota is not None and pool0 is not None and cur[1] is not None:
+            if cur[1] < pool0:
+                self.samples = collections.deque([cur])
+                return None
+            terms.append(quota - (cur[1] - pool0) / dt)
+        if idle0 is not None and cur[2] is not None:
+            if cur[2] < idle0:
+                self.samples = collections.deque([cur])
+                return None
+            terms.append((cur[2] - idle0) / dt)
+        return min(terms) if terms else None
 
 
 def read_untracked_mem(path):
@@ -1097,11 +1221,15 @@ State = collections.namedtuple(
 # count. It carries a default so the policy suite keeps constructing Inputs
 # without it, and so a new field can never silently become load-bearing: any
 # branch that started reading it would be reading None in every unit test.
+# `cpu_room` is CPU nobody is using, in cores -- the smaller of the pool's
+# unused quota and the machine's idle cores, averaged by CpuMeter -- or None for
+# no signal, which passes the CPU half of the load test exactly as unreadable
+# memory passes the memory half.
 Inputs = collections.namedtuple(
     "Inputs",
     "now psi10 psi60 pool_mem occupied resident untracked pool_cache "
-    "mem_available desktop_psi10",
-    defaults=(None, None, None),
+    "mem_available desktop_psi10 cpu_room",
+    defaults=(None, None, None, None),
 )
 
 # One capacity transition. `tag` is the branch that fired (TIGHTEN / LOOSEN /
@@ -1270,7 +1398,12 @@ def decide(state, inputs, cfg):
     # memory.high unset would otherwise serialise every build forever.
     mem_ok = headroom is None or headroom >= need
     psi_ok = psi10 is None or psi10 <= cfg.grant_psi
-    healthy = mem_ok and psi_ok
+    # Part three, CPU (see job_cores): room for two more jobs' worth of cores.
+    # None is NO SIGNAL, like unreadable memory above.
+    cpu_room = inputs.cpu_room
+    cpu_need = cfg.grant_cpu_jobs * cfg.job_cores
+    cpu_ok = cpu_room is None or cpu_room >= cpu_need
+    healthy = mem_ok and psi_ok and cpu_ok
 
     # The RESIDENT CAP folds into the PUBLISHED health bit only: that
     # field is read solely by jobs about to become resident (builds
@@ -1321,6 +1454,15 @@ def decide(state, inputs, cfg):
         if headroom is None
         else max(0, int(headroom // cfg.job_bytes) - 1)
     )
+    # The same bound in cores: five typechecks restarting together after a
+    # phase boundary need five jobs' worth of CPU, and the load test only
+    # checked for two. One job of slack in hand, as for memory.
+    if cpu_room is not None:
+        cpu_absorbable = max(0, int(cpu_room // cfg.job_cores) - 1)
+        absorbable = (
+            cpu_absorbable if absorbable is None
+            else min(absorbable, cpu_absorbable)
+        )
 
     # Is `allowed` ITSELF the binding constraint? That is the only
     # question a loosen has any business answering, and the test must be
@@ -1666,6 +1808,8 @@ def decide(state, inputs, cfg):
                 bits.append(f"(cache {inputs.pool_cache / 2**30:.1f}G excl)")
         if not psi_ok:
             bits.append(f"psi10={psi10:.1f}%")
+        if not cpu_ok:
+            bits.append(f"cpu_room={cpu_room:.1f}<{cpu_need:.1f}cores")
         hold = (
             f"HOLD {' '.join(bits)} {cache_tok} "
             f"occupied={occupied} allowed={allowed}"
@@ -1738,7 +1882,9 @@ def main(sleep=time.sleep):
         f"dwell={CFG.dwell}s interval={CFG.interval}s "
         f"grow+{CFG.grow_step} every>={CFG.grant_every}s free<={CFG.burst} "
         f"needs {CFG.grant_headroom_jobs}x{CFG.job_bytes / 2**30:.1f}G free "
-        f"and psi10<={CFG.grant_psi}% max_resident={CFG.max_resident} "
+        f"and psi10<={CFG.grant_psi}% "
+        f"and cpu_room>={CFG.grant_cpu_jobs}x{CFG.job_cores}cores"
+        f"@{CFG.cpu_window}s max_resident={CFG.max_resident} "
         # The self-inflicted predicate, in the shape decide() evaluates it:
         # (headroom OR build-share) AND avail AND desktop-quiet. Only the
         # desktop term used to appear here, which made a [self-inflicted] tag
@@ -1763,6 +1909,7 @@ def main(sleep=time.sleep):
 
     prev_effective = None
     last_hold_log = 0.0
+    cpu = CpuMeter(POOL, CFG.cpu_window, PROC_STAT)
     try:
         while not stop["now"]:
             psi10, psi60 = read_psi(POOL, "full")
@@ -1780,6 +1927,7 @@ def main(sleep=time.sleep):
             occupied = sem.occupancy()
             resident = sem.resident()
             now = time.monotonic()
+            cpu_room = cpu.sample(now)
 
             d = decide(
                 state,
@@ -1787,7 +1935,7 @@ def main(sleep=time.sleep):
                     now=now, psi10=psi10, psi60=psi60, pool_mem=pool_mem,
                     occupied=occupied, resident=resident, untracked=untracked,
                     pool_cache=pool_cache, mem_available=mem_available,
-                    desktop_psi10=desktop_psi10,
+                    desktop_psi10=desktop_psi10, cpu_room=cpu_room,
                 ),
                 CFG,
             )
