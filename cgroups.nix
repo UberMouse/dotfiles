@@ -67,13 +67,22 @@ in
       # work-conserving (an idle desktop still hands the pool its whole quota)
       # and acts at scheduler granularity, not on a governor tick. At par
       # (100, the default, until 2026-11-17) a saturated pool split contended
-      # cores evenly with the browser/Slack in app.slice; at 30 the outside
-      # sibling wins ~3:1. 30 matches systemd's own background.slice -- builds
-      # are background work. Two limits on what this buys:
+      # cores evenly with app.slice; at 30 the outside sibling wins ~3:1. 30
+      # matches systemd's own background.slice -- builds are background work.
+      # Three limits on what this buys:
       #   * it ranks the pool only against its SIBLINGS in user@.service
       #     (app/session/claude/background slices). nix-daemon (system.slice)
       #     and machine.slice compete at the root against user.slice as a
       #     whole, so a nix build is not out-ranked by this.
+      #   * THE DESKTOP IS NOT ONE OF THOSE SIBLINGS. Xorg, i3, Slack and
+      #     nearly every browser process live in the logind session-<N>.scope,
+      #     which sits beside the WHOLE of user@<uid>.service under
+      #     user-<uid>.slice; only a browser's first launcher process lands in
+      #     app.slice. So against the desktop this weight did nothing: measured
+      #     2026-11-24, a week after it shipped, the session scope ran cpu
+      #     full avg300=22% while claude-ui (weighted) sat at 3%. The desktop's
+      #     edge is therefore granted on the SCOPE, by desktop-memory-protect
+      #     in nixos.nix (CPUWeight there), not by anything in this file.
       #   * the agents fleet lives INSIDE the pool, so under desktop load the
       #     interactive agent sessions yield along with the builds. That is the
       #     intended order (desktop > agents), not a side effect.

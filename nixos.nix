@@ -514,7 +514,7 @@ in
   # Reassert memory.min on taylorl's x11/wayland session scope at boot and every
   # 5 min. --runtime avoids piling persistent drop-ins per session number.
   systemd.services.desktop-memory-protect = {
-    description = "Guarantee the graphical session's RAM (memory.min) + disk I/O priority (io.latency) vs heavy background load";
+    description = "Guarantee the graphical session's RAM (memory.min), CPU priority (cpu.weight) + disk I/O priority (io.latency) vs heavy background load";
     serviceConfig.Type = "oneshot";
     path = [
       pkgs.systemd
@@ -553,6 +553,16 @@ in
         # enough: verified live, the slice still read 8G until this line changed.
         [ -n "$uid" ] && systemctl set-property --runtime "user-$uid.slice" MemoryMin=${memory.userSliceMin} 2>/dev/null || true
         systemctl set-property --runtime "session-$s.scope" MemoryMin=${memory.desktopMin} 2>/dev/null || true
+        # CPUWeight: the desktop's CPU edge over the build pool. It has to be
+        # set HERE, on the scope: the scope's CPU sibling is the whole of
+        # user@<uid>.service (pool, fleet, claude-ui, app.slice), so the pool's
+        # own CPUWeight=30 in cgroups.nix ranks it only against app.slice and
+        # never against Xorg/i3/the browser. 300 restores the ~3:1 edge that
+        # change meant to give. Work-conserving, so an idle desktop still hands
+        # the pool its whole quota. Tried live 2026-11-24 at equal pool load
+        # (7-9.5 cores): desktop cpu full stall went from ~6% to ~3% of 10 s
+        # windows.
+        systemctl set-property --runtime "session-$s.scope" CPUWeight=300 2>/dev/null || true
         # io.latency: Xorg's disk I/O jumps the queue -- when the session's I/O
         # latency exceeds 50ms the kernel throttles the competing build pool, so a
         # parallel-build storm (mq-deadline shares one queue) can't stall the
