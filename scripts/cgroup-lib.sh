@@ -1,7 +1,9 @@
 # shellcheck shell=bash
 # cgroup-lib -- the helpers cgroup-governor.sh and cgroup-pressure-monitor.sh
 # used to carry as byte-identical copies. SOURCED, never executed (hence no
-# shebang; the directive above tells shellcheck the dialect).
+# shebang; the directive above tells shellcheck the dialect). kx-build-slot
+# sources it too, for wt_key and the pool path (CGLIB pinned by
+# scriptBins/default.nix, same reason as below).
 #
 # The consumers are systemd units whose ExecStart interpolates a SINGLE FILE
 # into the store (`${pkgs.bash}/bin/bash ${./scripts/x.sh}`), so `dirname
@@ -68,6 +70,40 @@ FREEZE_TARGETS=()
 kx_freeze_targets() {
   FREEZE_TARGETS=( "$1"/mj-*.scope "$1"/transient "$1"/transient/*/ )
   FREEZE_TARGETS=( "${FREEZE_TARGETS[@]%/}" )
+  return 0
+}
+
+# Which worktree a worker belongs to, as a cgroup-safe leaf name: the key of
+# its transient/<worktree> leaf. The cwd is asked first (a jest worker's cwd
+# is the package dir INSIDE its worktree), then the argv (node's script path
+# usually names the worktree too); the last `.claude/worktrees/<name>`
+# component wins, because worktrees nest and the innermost one is the job's
+# own. Anything unkeyable shares `misc`.
+#
+# TWO CONSUMERS, ONE KEY: the governor's sweep_transient (migrating workers it
+# finds) and kx-build-slot (placing its own job there before it allocates --
+# see ACCOUNTING HOME in its header). A job keyed differently by the two would
+# be split across two leaves, and the per-worktree cap would count it twice.
+#
+# FORK-FREE, like the rest of the sweep: bash has no readlink builtin, so the
+# cwd is resolved with a builtin `cd -P` into /proc/<pid>/cwd and back. A cwd
+# that has been deleted, or a pid that has exited, fails the cd and falls
+# through to the argv. The name charset is pinned (and may not start with a
+# dot) so no worktree name can ever spell a cgroup control file. The `cd /`
+# fallback makes this UNSAFE to call in a shell whose cwd matters -- a caller
+# like that runs it in a subshell, as kx-build-slot does.
+WT_KEY=""
+wt_key() {  # pid cmdline -> WT_KEY
+  local re='/\.claude/worktrees/([A-Za-z0-9_][A-Za-z0-9._-]*)' here="$PWD"
+  WT_KEY=""
+  if cd -P -- "/proc/$1/cwd" 2>/dev/null; then
+    [[ "$PWD/" =~ .*$re/ ]] && WT_KEY="${BASH_REMATCH[1]}"
+    cd -- "$here" 2>/dev/null || cd /
+  fi
+  if [ -z "$WT_KEY" ] && [[ "$2" =~ .*$re ]]; then
+    WT_KEY="${BASH_REMATCH[1]}"
+  fi
+  : "${WT_KEY:=misc}"
   return 0
 }
 

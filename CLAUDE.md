@@ -339,7 +339,17 @@ Traps when diagnosing it:
   tightening early). The FLEET LEAF, never the whole agents slice: its
   `transient` sibling holds the agents' eslint/heft/tsc/jest workers the
   governor sweeps there, which are builds — discounting them hid ~6G from the
-  predictive signal during the 2026-09-30 stalls. The LOAD TEST is deliberately NOT corrected this way:
+  predictive signal during the 2026-09-30 stalls. **But moving a process does
+  not move its memory**: cgroup v2 never migrates a charge, so a worker the
+  sweep catches late leaves what it already allocated billed to fleet. The
+  sweep runs only off NORMAL, every 30 s at most, and only on workers already
+  over 128 MB. So the leaf split alone left the signal blind: measured 2026-11-24,
+  a transient leaf charged 0.31G for 4.33G resident, and 5 of ~2,786 tightens
+  since October came from it. `kx-build-slot` therefore places each gated job
+  in its per-worktree transient leaf BEFORE it starts (ACCOUNTING HOME in its
+  header; the key is the shared `wt_key` in `scripts/cgroup-lib.sh`). Judge
+  any "which cgroup is this memory in" question by where it was ALLOCATED,
+  never by where the process sits now. The LOAD TEST is deliberately NOT corrected this way:
   its headroom is `high - current`, and subtracting the same bytes from both
   terms cancels. Free bytes are free bytes no matter who is not using them.
   That reasoning covers the FLEET only — both signals take a `current`

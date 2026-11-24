@@ -381,9 +381,16 @@ assert builtins.all (n: builtins.elem (opTools.${n}.caller or n) opShimCallers) 
     # Client half of the build admission semaphore (controller lives in
     # cgroups.nix). Deliberately NOT errexit: the slot scan relies on
     # `flock -n` failing on a busy slot, which is the normal path, not an
-    # error.
+    # error. CGLIB is pinned (for wt_key and the pool path -- ACCOUNTING HOME
+    # in the script's header) UNCONDITIONALLY and unexported: an inherited
+    # CGLIB could name an older lib's store path, and the job it wraps has no
+    # use for it.
     (sh {
       name = "kx-build-slot";
+      text = ''
+        CGLIB="${../scripts/cgroup-lib.sh}"
+      ''
+      + builtins.readFile ./bins/kx-build-slot.sh;
       # No gawk: --help extraction is pure bash now, in line with the script's
       # own depend-on-nothing rule (probe_pids' grep story).
       runtimeInputs = [

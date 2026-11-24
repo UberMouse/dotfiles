@@ -51,6 +51,14 @@ SEM = BASE / "sem"
 HOME = BASE / "home"
 SEM.mkdir(parents=True)
 HOME.mkdir(parents=True)
+# The client moves ITSELF into a transient/<worktree> leaf when it finds itself
+# inside the build pool (ACCOUNTING HOME), and this suite is routinely run from
+# an agent shell that IS inside the pool. Every env below is a copy of
+# os.environ, so pointing the pool at a fixture HERE keeps every section --
+# present and future -- from migrating itself into the real pool. Section 15
+# overrides it deliberately, together with the KX_SELF_CGROUP seam.
+os.environ["KX_POOL"] = str(BASE / "no-pool")
+os.environ.pop("KX_SELF_CGROUP", None)
 LOG = HOME / ".local/state/cgroup-pressure/build-semaphore.log"
 
 # A fake "daemon": a sleep with a distinctive argv we can match exactly. Stands
@@ -370,6 +378,7 @@ wrapped.write_text(
     f"#!{BASH}\n"
     "set -o nounset\n"
     'export PATH="/nix/store/0000000000000000-fake/bin:$PATH"\n'
+    'CGLIB="/nix/store/0000000000000000-cgroup-lib.sh"\n'
     + SLOT.read_text()
 )
 p = subprocess.run(["bash", "-o", "nounset", str(wrapped), "--help"],
@@ -814,5 +823,109 @@ w.wait(timeout=10)
 q.communicate(timeout=30)
 check("the build runs once the server holds nothing", q.returncode, 0)
 bsc.Semaphore(SEM, 4).resident()  # prune the SIGKILLed server's marker
+
+# 15. ACCOUNTING HOME. A job started inside the pool moves itself into the
+#     transient/<worktree> leaf of its own slice BEFORE it allocates, because
+#     cgroup v2 never migrates a memory charge after the fact (measured
+#     2026-11-24: a swept leaf charged 0.31G for 4.33G resident). Run against a
+#     synthetic pool: KX_POOL names it and KX_SELF_CGROUP says which of its
+#     cgroups the job "is in". A plain directory accepts the cgroup.procs write
+#     as an ordinary file, so the assertion is exactly what was written where.
+CGP = BASE / "pool"
+AGENTS = CGP / "worktrees-agents.slice"
+WTDIR = BASE / "k" / ".claude" / "worktrees" / "feat-x" / "packages" / "a"
+WTDIR.mkdir(parents=True)
+(AGENTS / "fleet").mkdir(parents=True)
+
+
+def placed(cg, *cmd, cwd=WTDIR, sem=None, nested=False):
+    """Run kx-build-slot as a job sitting in cgroup `cg`; the child prints its
+    PARENT's pid, which is the wrapper on the gated path. On the fail-open
+    path the wrapper EXECs the child and $PPID is the test runner instead, so
+    gated runs are the ones that pin the pid."""
+    env = dict(os.environ)
+    env.update(KX_POOL=str(CGP), KX_SELF_CGROUP=str(cg), HOME=str(HOME),
+               KX_BUILD_SEM_DIR=str(sem or BASE / "nope"))
+    env.pop("KX_BUILD_SLOT_HELD", None)
+    if nested:
+        env["KX_BUILD_SLOT_HELD"] = "1"
+    return subprocess.run(
+        ["bash", "-o", "nounset", str(SLOT), "--timeout", "5", "--",
+         *(cmd or ("bash", "-c", 'echo "$PPID"; pwd -P'))],
+        env=env, capture_output=True, text=True, cwd=cwd,
+    )
+
+
+def procs(leaf):
+    f = leaf / "cgroup.procs"
+    return f.read_text().split() if f.is_file() else []
+
+
+def reset_pool():
+    shutil.rmtree(CGP)
+    (AGENTS / "fleet").mkdir(parents=True)
+
+
+slots(4)
+publish(allowed=4, occupied=0)
+log_text()
+p = placed(AGENTS / "fleet", sem=SEM)
+out = p.stdout.split()
+check("a fleet job joins transient/<its worktree>, keyed from its cwd",
+      procs(AGENTS / "transient" / "feat-x"), out[:1])
+check("...and runs in the directory it was started in",
+      out[1:], [str(WTDIR.resolve())])
+check("...and the move is silent when it works", log_text(), "")
+check("...and nothing else in the pool was written",
+      sorted(x.name for x in (AGENTS / "transient").iterdir()), ["feat-x"])
+
+reset_pool()
+p = placed(AGENTS / "fleet", "sh", "-c", "exit 3",
+           cwd=BASE)
+check("the fail-open path moves too (ungated jobs allocate all the same), "
+      "and its exit status survives", p.returncode, 3)
+check("...keyed `misc` when neither cwd nor argv names a worktree",
+      len(procs(AGENTS / "transient" / "misc")), 1)
+
+reset_pool()
+placed(AGENTS / "fleet", "true", "/k/.claude/worktrees/from-argv/bin/heft",
+       cwd=BASE)
+check("the argv names the worktree when the cwd does not",
+      len(procs(AGENTS / "transient" / "from-argv")), 1)
+
+reset_pool()
+scope = CGP / "worktrees-feat-x.slice" / "claude-feat-x.scope"
+scope.mkdir(parents=True)
+placed(scope)
+check("an agent's claude-<name>.scope job moves within ITS OWN slice",
+      len(procs(CGP / "worktrees-feat-x.slice" / "transient" / "feat-x")), 1)
+
+for why, cg, kw in [
+    ("an mj-*.scope build daemon's job stays put (already its own unit)",
+     CGP / "worktrees-feat-x.slice" / "mj-feat-x.scope", {}),
+    ("a job already in a transient leaf stays put",
+     AGENTS / "transient" / "feat-x", {}),
+    ("a job outside the pool is not touched",
+     BASE / "elsewhere.scope", {}),
+    ("a nested gated job (KX_BUILD_SLOT_HELD) stays put",
+     AGENTS / "fleet", {"nested": True}),
+]:
+    reset_pool()
+    cg.mkdir(parents=True, exist_ok=True)
+    p = placed(cg, **kw)
+    written = sorted(str(f.relative_to(BASE)) for f in BASE.rglob("cgroup.procs"))
+    check(why, (p.returncode, written), (0, []))
+
+reset_pool()
+# A cgroup.procs that is a DIRECTORY refuses the write, the way a cgroup the
+# user may not write to (no delegation) refuses it live.
+(AGENTS / "transient" / "feat-x" / "cgroup.procs").mkdir(parents=True)
+log_text()
+p = placed(AGENTS / "fleet", "sh", "-c", "echo ran; exit 4", sem=SEM)
+check("a refused move still runs the job, status intact",
+      (p.stdout.strip(), p.returncode), ("ran", 4))
+lt = log_text()
+check("...and says so in the log, naming where its memory went",
+      "CGROUP-MOVE-FAILED" in lt and "worktrees-agents.slice/fleet" in lt, True)
 
 summary(cleanup_dir=BASE)

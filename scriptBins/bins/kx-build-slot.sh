@@ -143,6 +143,33 @@
 # safe for the reason sem_waiting in wt-cgroup-status.sh gives: it reserves
 # nothing. Every failure here -- unreadable marker, garbage threshold -- reads
 # as NO priority waiter, so the worst case is the old unordered race.
+#
+# ACCOUNTING HOME (transient/<worktree>). Before anything else, a job started
+# from inside the build pool moves ITSELF into the per-worktree transient leaf
+# of the slice it is in -- the same leaf the governor's sweep_transient would
+# migrate it to (key: wt_key in scripts/cgroup-lib.sh, shared so the two can
+# never disagree). Children forked after the move are born there, so every
+# byte the job allocates is charged to the leaf from the first page.
+#
+# WHY NOT LEAVE IT TO THE SWEEP. cgroup v2 NEVER MIGRATES A MEMORY CHARGE: a
+# page stays billed to the cgroup that allocated it, wherever its process
+# moves afterwards. The sweep catches a worker only off the NORMAL path, at
+# most every 30 s, and only once it is already over 128 MB -- by which time a
+# heft typecheck has allocated most of its working set in the agents FLEET
+# leaf. Measured 2026-11-24: a transient leaf charged 0.31G while its two
+# processes held 4.33G resident, and fleet charged 15G against 6.5G of its own
+# processes. The semaphore controller reads fleet memory as "not builds" and
+# subtracts it from its predictive signal, so that signal went blind: 5 of
+# ~2,786 TIGHTENs since October came from it, every other one from PSI after
+# the stall had already started.
+#
+# Placement rules mirror sweep_transient: only a cgroup that is a DIRECT child
+# of a worktrees-*.slice in the pool moves (fleet, a claude-<name>.scope);
+# mj-*.scope build daemons are already their own accounting and freeze unit,
+# and a job already inside transient/ (a nested gated job) stays put. Outside
+# the pool -- a terminal, CI, another host -- it is a no-op. EVERY failure is
+# fail-open: the job runs where it is, with its memory charged where it would
+# have been anyway, and a failed write says so in the log.
 
 label=""
 timeout_s="${KX_BUILD_SLOT_TIMEOUT:-600}"
@@ -304,6 +331,57 @@ wait_marker_drop() {
   exec {wait_fd}>&-
   wait_fd=""
 }
+
+# ACCOUNTING HOME (see the header). Moves THIS shell ($$ -- the main shell, so
+# every command it later forks, and the job itself, is born in the leaf).
+move_to_transient() {
+  local lib cg="" line rest sl leaf target key
+  # A nested gated job inherited its ancestor's placement; nothing to decide.
+  [ -z "${KX_BUILD_SLOT_HELD:-}" ] || return 0
+  # CGLIB is pinned to the lib's store path by scriptBins/default.nix; the
+  # fallback is the source tree, for the test suite.
+  lib="${CGLIB:-$(dirname "${BASH_SOURCE[0]}")/../../scripts/cgroup-lib.sh}"
+  # shellcheck disable=SC1090,SC1091  # path is env-supplied in production
+  . "$lib" 2>/dev/null || return 0
+  kx_cgroup_paths 2>/dev/null || return 0
+  # The cgroup this shell is in. KX_SELF_CGROUP is the test seam: an absolute
+  # directory standing in for /sys/fs/cgroup<path>, so the suite can place a
+  # "job" in a synthetic pool without touching a real cgroup.
+  if [ -n "${KX_SELF_CGROUP:-}" ]; then
+    cg="$KX_SELF_CGROUP"
+  else
+    while IFS= read -r line; do
+      case "$line" in 0::*) cg="/sys/fs/cgroup${line#0::}"; break ;; esac
+    done 2>/dev/null < /proc/self/cgroup
+  fi
+  [ -n "$cg" ] || return 0
+  case "$cg" in "$POOL"/worktrees-*.slice/*) ;; *) return 0 ;; esac
+  rest="${cg#"$POOL"/}"
+  sl="${rest%%/*}"
+  leaf="${rest#*/}"
+  case "$leaf" in */* | mj-*.scope | transient) return 0 ;; esac
+  # In a subshell: wt_key cd's into /proc/<pid>/cwd and back, and falls back to
+  # `cd /` if the way back fails -- which in THIS shell would run the job from
+  # the wrong directory. $$ is still this shell inside the subshell.
+  key=$(wt_key "$$" "$*" && printf '%s' "$WT_KEY") || return 0
+  [ -n "$key" ] || return 0
+  target="$POOL/$sl/transient/$key"
+  # Twice: the governor prunes unpopulated leaves, so one can vanish between
+  # this mkdir and the write. A second miss is not a race any more.
+  local _
+  for _ in 1 2; do
+    mkdir -p "$target" 2>/dev/null \
+      && printf '%s\n' "$$" > "$target/cgroup.procs" 2>/dev/null \
+      && return 0
+  done
+  slotlog "CGROUP-MOVE-FAILED $label cannot join ${target#"$POOL"/} - running in $sl/$leaf, its memory charged there"
+  return 0
+}
+
+# First, ahead of every fail-open path: a job that runs ungated still allocates,
+# and its memory belongs in its leaf all the same. A nested gated job is
+# already in transient/ (inherited) and returns at once.
+move_to_transient "$@"
 
 # Fail-open 1 and 2: nothing to coordinate with, or we already hold a slot.
 if [ ! -d "$SEM_DIR" ] || [ -n "${KX_BUILD_SLOT_HELD:-}" ]; then

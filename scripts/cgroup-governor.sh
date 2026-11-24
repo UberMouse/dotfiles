@@ -668,35 +668,18 @@ delegate_subtree() {
   return 1
 }
 
-# Which worktree a worker belongs to, as a cgroup-safe leaf name. The cwd is
-# asked first (a jest worker's cwd is the package dir INSIDE its worktree),
-# then the argv (node's script path usually names the worktree too); the last
-# `.claude/worktrees/<name>` component wins, because worktrees nest and the
-# innermost one is the job's own. Anything unkeyable shares `misc`.
-#
-# FORK-FREE, like the rest of the sweep: bash has no readlink builtin, so the
-# cwd is resolved with a builtin `cd -P` into /proc/<pid>/cwd and back. A cwd
-# that has been deleted, or a pid that has exited, fails the cd and falls
-# through to the argv. The name charset is pinned (and may not start with a
-# dot) so no worktree name can ever spell a cgroup control file.
-WT_KEY=""
-wt_key() {  # pid cmdline -> WT_KEY
-  local re='/\.claude/worktrees/([A-Za-z0-9_][A-Za-z0-9._-]*)' here="$PWD"
-  WT_KEY=""
-  if cd -P -- "/proc/$1/cwd" 2>/dev/null; then
-    [[ "$PWD/" =~ .*$re/ ]] && WT_KEY="${BASH_REMATCH[1]}"
-    cd -- "$here" 2>/dev/null || cd /
-  fi
-  if [ -z "$WT_KEY" ] && [[ "$2" =~ .*$re ]]; then
-    WT_KEY="${BASH_REMATCH[1]}"
-  fi
-  : "${WT_KEY:=misc}"
-  return 0
-}
+# wt_key (which transient/<worktree> leaf a worker belongs to) lives in
+# cgroup-lib.sh: kx-build-slot places its own jobs into the same leaves, and
+# the two must never key a worktree differently.
 
 # Move heavy workers into a freezable `transient/<worktree>` leaf of the slice
-# they are ALREADY in. Same parent slice => memory accounting and budgets are
-# completely unchanged; the migration exists only to make them independently
+# they are ALREADY in. Same parent slice => the SLICE's accounting and budgets
+# are unchanged -- but the LEAF's are too, and that is the catch: cgroup v2
+# never migrates a charge, so what a worker allocated before the move stays
+# billed to the cgroup it left (fleet, for an agent's job). That is why gated
+# jobs no longer wait for this sweep -- kx-build-slot moves them into the same
+# leaf before they start. This sweep remains the catch-all for heavy work that
+# is not gated. The migration exists only to make them independently
 # freezable -- and, since 2026-09-23, freezable PER WORKTREE: one leaf per
 # agent's job lets the duty-B cap hold one test run while another proceeds.
 # As a single leaf it could only freeze every agent job or none, and on 09-23
