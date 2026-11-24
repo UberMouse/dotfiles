@@ -284,7 +284,6 @@ in
   services.displayManager.autoLogin.user = user;
 
   services.tailscale.enable = true;
-  services.kolide-launcher.enable = true;
 
   # === Out-of-memory protection ============================================
   # Primary: nohang (PSI-driven). Acts on memory *pressure* while RAM still

@@ -52,11 +52,6 @@ composing, in module order:
 - `work-vm.nix` — VMware hardware (filesystems, LUKS). Machine-unique; listed
   in the flake's module list so `nixos.nix` stays host-generic.
 - `nixos.nix` — system-level config (services, users, i3, OOM protection)
-- the kolide-launcher input's NixOS module — a root-privileged endpoint agent,
-  enabled in `nixos.nix`. It tracks upstream `main` and moves with the weekly
-  `nix flake update` like every other input; it deliberately has NO UPDATE.md
-  (retired 3547f73 — not worth the weekly question). Don't re-flag the
-  missing spec in audits.
 - `home.nix` — user-level config via home-manager (packages, programs)
 - `cgroups.nix` — the worktrees resource-pool subsystem (pool slices + the
   governor/monitor/semaphore-controller services); imported by `home.nix`

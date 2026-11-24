@@ -37,16 +37,6 @@
       url = "github:nix-community/home-manager/release-26.05";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    kolide-launcher = {
-      # Tracks upstream main, moved by the weekly `nix flake update` like
-      # every other input. This was a hand-frozen rev 2026-08-07..08-08 (the
-      # UPDATE.md that owned it retired the same day), which left a
-      # root-privileged system service pinned forever with no mechanism to
-      # ever surface it -- per taylorl, riding the lockfile beats an unowned
-      # freeze.
-      url = "github:kolide/nix-agent";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
   };
 
   outputs =
@@ -56,7 +46,6 @@
       playwright,
       self,
       nixpkgs-unstable,
-      kolide-launcher,
       ...
     }:
     let
@@ -99,7 +88,6 @@
           # a future second host whose nixosConfiguration differs only here.
           ./work-vm.nix
           ./nixos.nix
-          kolide-launcher.nixosModules.kolide-launcher
           home-manager.nixosModules.home-manager
           {
             home-manager.extraSpecialArgs = { inherit unstable-pkgs; };
