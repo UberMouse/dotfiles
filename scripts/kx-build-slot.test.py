@@ -21,6 +21,7 @@ fail-open paths. The controller half has its own suites (policy + machinery).
 import fcntl
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -637,7 +638,12 @@ check("resident-self marker names the WRAPPER's own pid",
 check("resident-self holds the slot while the server runs", held(), True)
 check("real resident() counts the self-keeper", bsc.Semaphore(SEM, 4).resident(), 1)
 check("real resident() left the live marker alone", markers(), ["slot.00"])
-check("admission is logged", "RESIDENT-SELF srv holds slot.00" in log_text(), True)
+# Waited for, not read once: the client writes the marker BEFORE the log line,
+# so the marker appearing does not mean the line has landed yet.
+check("admission is logged",
+      bool(wait_for(lambda: "RESIDENT-SELF srv holds slot.00" in LOG.read_text(),
+                    timeout=10)), True)
+log_text()
 check("server and wrapper have both trapped TERM",
       bool(wait_for(lambda: Path(f"{got}.ready").exists() and term_armed(w.pid),
                     timeout=10)), True)
@@ -927,5 +933,99 @@ check("a refused move still runs the job, status intact",
 lt = log_text()
 check("...and says so in the log, naming where its memory went",
       "CGROUP-MOVE-FAILED" in lt and "worktrees-agents.slice/fleet" in lt, True)
+
+# 16. THE MANUAL PAUSE (kx-builds off; contract in cgroup-lib.sh's
+#     kx_pause_paths, the command's own suite in kx-builds.test.py). Every job
+#     here runs with --timeout 0, so any pass that reaches a timeout check
+#     fails open AT ONCE: a job that is still held proves the pause sits ahead
+#     of every one of them.
+os.environ["KX_POOL"] = str(BASE / "no-pool")
+os.environ.pop("KX_SELF_CGROUP", None)
+PAUSED = SEM / "paused"
+LEDGER = SEM / "paused-total"
+RAN = BASE / "pause-ran"
+
+
+def logged(needle):
+    try:
+        return needle in LOG.read_text()
+    except OSError:
+        return False
+
+
+# (a) Held while paused, admitted on resume -- free slots and a healthy pool
+#     throughout, so the pause is the only thing standing in the way.
+slots()
+publish(allowed=4, occupied=0, healthy=1)
+log_text()
+RAN.unlink(missing_ok=True)
+PAUSED.write_text(f"{int(time.time())}\n")
+q = spawn("--label", "paused", "--", "touch", str(RAN), timeout="0")
+check("a paused job logs PAUSE-WAIT",
+      bool(wait_for(lambda: logged("PAUSE-WAIT paused"), timeout=10)), True)
+check("...and has not run, timeout 0 notwithstanding", RAN.exists(), False)
+check("...and is counted in the queue",
+      bool(wait_for(lambda: waiters() == [str(q.pid)], timeout=10)), True)
+PAUSED.unlink()
+q.communicate(timeout=30)
+lt = LOG.read_text()
+check("resumed, it runs", (q.returncode, RAN.exists()), (0, True))
+check("...through a slot, not a timeout", "UNGATED" in lt, False)
+check("...and logs the resume", "PAUSE-RESUMED paused" in lt, True)
+
+# (b) PAUSED TIME IS NOT WAITED TIME. A job frozen with the builds wakes with
+#     the whole pause on its wall clock; the ledger is what keeps it from
+#     timing out on its first pass. Stand-in for the freeze: a ledger claiming
+#     a pause far longer than the wait, with every slot busy after resume. An
+#     uncorrected clock fails open on that pass (timeout 0); a corrected one
+#     keeps waiting until a slot frees.
+slots(2)
+publish(allowed=8, occupied=0, healthy=1)
+log_text()
+LEDGER.unlink(missing_ok=True)
+PAUSED.write_text(f"{int(time.time())}\n")
+busy = [open(SEM / f"slot.{i:02d}", "w") for i in range(2)]
+for fh in busy:
+    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+q = spawn("--label", "pauseclock", "--", "true", timeout="0")
+wait_for(lambda: logged("PAUSE-WAIT pauseclock"), timeout=10)
+LEDGER.write_text("100000\n")
+PAUSED.unlink()
+check("the resumed job logs its pause-corrected wait",
+      bool(wait_for(lambda: logged("PAUSE-RESUMED pauseclock"), timeout=10)), True)
+check("...and is still queued on the busy slots, not timed out",
+      bool(wait_for(lambda: waiters() == [str(q.pid)], timeout=10)), True)
+for fh in busy:
+    fh.close()
+q.communicate(timeout=30)
+lt = LOG.read_text()
+check("it then takes a slot", q.returncode, 0)
+check("...with no TIMEOUT: the pause was not counted as waiting",
+      "TIMEOUT pauseclock" in lt, False)
+LEDGER.unlink()
+
+# (c) The pause outranks fail-open 1b (no slot files: a controller restarting
+#     mid-pause must not be a hole in it).
+slots(0)
+log_text()
+RAN.unlink(missing_ok=True)
+PAUSED.write_text(f"{int(time.time())}\n")
+q = spawn("--label", "noslots", "--", "touch", str(RAN), timeout="0")
+check("with no slot files a paused job still waits",
+      bool(wait_for(lambda: logged("PAUSE-WAIT noslots"), timeout=10)), True)
+check("...and has not run", RAN.exists(), False)
+PAUSED.unlink()
+q.communicate(timeout=30)
+check("resumed with no slots, it fails open as before", RAN.exists(), True)
+slots()
+
+# (d) tick_waited is the ONLY place `waited` is computed. A raw
+#     `waited=$((now - start))` added to a future wait path would read every
+#     pause as waiting and reopen the resume stampede.
+body = SLOT.read_text()
+assigns = [ln.strip() for ln in body.splitlines()
+           if re.match(r"\s*waited=", ln)]
+check("waited is assigned only by its init and tick_waited",
+      assigns, ["waited=0", "waited=$(( now - start - (PAUSED_SECS - paused0) ))"])
 
 summary(cleanup_dir=BASE)

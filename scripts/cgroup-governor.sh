@@ -94,6 +94,16 @@
 # mid-freeze; (4) the systemd unit's ExecStopPost (cgroup-thaw-all) thaws every
 # mj-* scope AND every transient leaf in the pool, covering even SIGKILL.
 #
+# THE MANUAL PAUSE is the one exception to all four, on purpose. `kx-builds off`
+# freezes every mj-*.scope and `transient` parent and leaves a flag behind
+# (contract: kx_pause_paths in cgroup-lib.sh); `kx-builds on` is the ONLY thing
+# that thaws them. While the flag exists this governor thaws nothing
+# (thaw_scope refuses, and drops the scope from frozen_since so no deadline
+# keeps retrying), skips its duties, and re-freezes any target that appeared
+# since (pause_tick) -- a new worktree's mj scope, or a `transient` created by
+# the next job's placement. A pause is the user's explicit, indefinite hold, so
+# a deadline thawing it would be the bug, not the safety net.
+#
 # Set CGGOV_DRYRUN=1 to log every decision without touching a single cgroup file
 # -- the honest way to watch the policy for a day before letting it act.
 #
@@ -215,6 +225,7 @@ LOG="$OUTDIR/governor.log"
   echo "cgroup-governor: cannot source cgroup-lib.sh" >&2; exit 1;
 }
 kx_cgroup_paths
+kx_pause_paths
 # Reclaim target is the agents SLICE, deliberately -- not the `fleet` LEAF the
 # processes actually sit in. memory.reclaim on a parent reclaims across its whole
 # subtree, so the slice covers the fleet either way, and only the slice is
@@ -238,6 +249,7 @@ last_tick=0                  # loop-lag watchdog
 deleg_warned=0               # ensure_delegation: warn once, not every tick
 desktop_blind=0              # resolve_desktop failure: warn once, not every tick
 pool_blind=0                 # pool memory.pressure unreadable: warn once, not every tick
+paused_seen=0                # manual pause: log the transitions, not every tick
 reclaim_pid=""               # in-flight backgrounded reclaim, if any
 prev_refault=""              # agents slice counters at the previous tick, for
 prev_steal=""                #   duty A's refault ratio ("" = not yet sampled)
@@ -950,6 +962,15 @@ freeze_scope() {
 
 thaw_scope() {
   local sc="$1" why="${2:-}"
+  # THE MANUAL PAUSE owns every frozen scope (see the header). Refuse, and
+  # FORGET the scope: kept in frozen_since, the deadline enforcer would retry
+  # this every tick for as long as the pause lasts. `kx-builds on` thaws the
+  # whole freeze-target set through cgroup-thaw-all, this scope included.
+  if kx_paused; then
+    unset 'frozen_since[$sc]' 2>/dev/null || true
+    log "THAW|HELD $(pretty "${sc##*/}") - builds paused (kx-builds on resumes)${why:+ ($why)}"
+    return 0
+  fi
   if [ -n "$DRYRUN" ]; then
     unset 'frozen_since[$sc]' 2>/dev/null || true
     return 0
@@ -1370,6 +1391,25 @@ next_victim() {  # held_path... (reads BK_MEM/BK_PATH) -> NEXT_VICTIM
   return 0
 }
 
+# One tick while builds are paused (kx-builds off): re-assert the freeze on
+# every pause target, so one that appeared since the pause began -- a new
+# worktree's mj scope, a `transient` parent mkdir'd by the next job's placement
+# -- is held within a tick. Also drops everything from frozen_since: the pause
+# owns those scopes now, and kx-builds on thaws them. Fork-free (the loop calls
+# it every tick for as long as the pause lasts). The caller skips the duties.
+pause_tick() {
+  local sc
+  kx_pause_freeze_all "$POOL"
+  for sc in "${PF_FROZEN[@]}"; do
+    log "PAUSE|froze $(pretty "${sc#"$POOL"/}") (appeared during pause)"
+  done
+  for sc in "${PF_FAILED[@]}"; do
+    log "PAUSE|FAILED $(pretty "${sc#"$POOL"/}") - write to cgroup.freeze refused, it is RUNNING through the pause"
+  done
+  frozen_since=()
+  return 0
+}
+
 # TEST SEAM. scripts/cgroup-governor.test.py exercises the functions above
 # against a synthetic pool: it sources this file, overrides $POOL, and calls
 # them directly. `return` succeeds only in a sourced context, so a sourced
@@ -1446,6 +1486,27 @@ while :; do
 
   # --- 0b. Keep the agents subtree accounted. Cheap, fork-free, every tick. ---
   ensure_delegation
+
+  # --- 0c. THE MANUAL PAUSE (header). Builds are held by the user, not by
+  # pressure: hold any target that appeared since, keep sweeping heavy workers
+  # out of the fleet (they land in a frozen `transient` and stop with the rest),
+  # and skip the duties -- there is nothing for them to decide. ---
+  if kx_paused; then
+    if [ "$paused_seen" = 0 ]; then
+      log "PAUSE|builds paused (kx-builds off) - duties suspended, thawing nothing until kx-builds on"
+      paused_seen=1
+    fi
+    # Sweep FIRST: it can mkdir a slice's `transient`, and pause_tick then
+    # holds it in the same tick rather than the next.
+    maybe_sweep
+    pause_tick
+    brake_prune
+    sleep "$INTERVAL"; continue
+  fi
+  if [ "$paused_seen" = 1 ]; then
+    log "PAUSE|builds resumed - duties back on"
+    paused_seen=0
+  fi
 
   # A governor that cannot find the desktop measures NOTHING, and last_tick
   # was just refreshed above -- so without this warn-once its log is

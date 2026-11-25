@@ -401,6 +401,22 @@ Traps when diagnosing it:
   it (`YIELD` in the log). Freshness is load-bearing, not tidiness: a frozen
   or ^Z'd server keeps its lock and would stall every build to its timeout.
   Priority never bypasses the load test (the resident ratchet above).
+- **`kx-builds off` / `on` is a manual, INDEFINITE pause** (since 2026-11-25),
+  and the one frozen state every thaw path must leave alone. `off` drops
+  `$XDG_RUNTIME_DIR/kx-build-sem/paused` and freezes each slice's `mj-*.scope`
+  and whole `transient` parent, never `fleet` or `claude-*.scope`, so agents
+  stay live while their builds stop. The contract lives once, in
+  `kx_pause_paths` (`scripts/cgroup-lib.sh`), and four parties honour it:
+  `kx-build-slot` admits nothing; the governor thaws nothing (`thaw_scope`
+  refuses), skips its duties and re-freezes targets that appear mid-pause
+  (`pause_tick`); `cgroup-thaw-all` refuses (it is the governor's ExecStopPost,
+  so otherwise a switch would end the pause); and the bar shows `◱ ⏸`. A new
+  thaw path that ignores the flag ends pauses silently. **Paused time is
+  excluded from a waiter's timeout** via the `paused-total` ledger
+  (`tick_waited`): a waiter sits frozen in its transient leaf, so on thaw its
+  wall clock reads the whole pause as waiting. Uncorrected, every queued job
+  would time out on the same pass and run UNGATED. Tests:
+  `scripts/kx-builds.test.py` plus section 16 of `kx-build-slot.test.py`.
 
 Three files have to agree on residency — `kx-build-slot.sh` (keeper + marker),
 `packages/playwright-cli/package.nix` (`--resident-probe`; its build ASSERTS

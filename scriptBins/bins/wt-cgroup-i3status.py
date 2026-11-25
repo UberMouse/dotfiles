@@ -19,6 +19,12 @@
 #            the two numbers is the burst window, and watching it stay small is
 #            watching the ramp work.
 #
+#   ◱ ⏸ ⧗3   builds PAUSED by hand (`kx-builds off`): nothing is admitted and
+#            every build is frozen until `kx-builds on`. Drawn ahead of every
+#            other reading, controller state included, because a pause
+#            overrides all of them -- and a pause nobody can see is a machine
+#            whose builds silently never finish.
+#
 #   ◱ 1/1 ⧗3  the same block with a QUEUE: three jobs are waiting for a slot.
 #            Shown only when the queue is non-empty, the rule the ◐resident
 #            field already follows. Occupancy alone cannot tell a cap that is
@@ -466,6 +472,11 @@ def sem_block():
     holders = lock_holders()
     held = held_slots(holders)
     waiting = waiting_count(holders)
+    # THE MANUAL PAUSE first (header): its flag is the contract in
+    # cgroup-lib.sh's kx_pause_paths, and existence is the whole of it.
+    if os.path.exists(os.path.join(SEM_DIR, "paused")):
+        queue = f" ⧗{waiting}" if waiting else ""
+        return block(f"◱ ⏸{queue}", YELLOW, name="buildsem")
     if held is None:
         # Controller not running. Distinct from "idle" on purpose: an absent
         # semaphore means nothing is being gated at all, which is exactly the

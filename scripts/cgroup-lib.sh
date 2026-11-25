@@ -73,6 +73,106 @@ kx_freeze_targets() {
   return 0
 }
 
+# THE MANUAL PAUSE (`kx-builds off` / `kx-builds on`). One definition of its
+# on-disk contract, read by every party that must honour it:
+#
+#   $SEM_DIR/paused        exists = builds are paused; content = the epoch
+#                          second the pause began.
+#   $SEM_DIR/paused-total  cumulative seconds of every FINISHED pause (one
+#                          integer). Only grows; kx-builds on adds each pause
+#                          to it BEFORE removing the flag.
+#
+# kx-builds is the only writer. Readers:
+#   - kx-build-slot    admits nothing while paused, and subtracts paused time
+#                      from its timeout clock (kx_paused_secs). It must: it
+#                      sits in a transient leaf while it waits (ACCOUNTING
+#                      HOME), so it is FROZEN with the builds, and on thaw its
+#                      wall clock reads the whole pause as waiting -- every
+#                      queued job would hit its timeout at once and run
+#                      UNGATED, the exact stampede the pause was meant to
+#                      prevent.
+#   - cgroup-governor  re-freezes targets that appear mid-pause
+#                      (kx_pause_freeze_all) and never thaws while paused.
+#   - cgroup-thaw-all  refuses while paused (a governor restart during a switch
+#                      runs it as ExecStopPost).
+#   - the i3 bar and wt-cgroup-status (existence only).
+#
+# The ledger's one race (kx-builds on has added this pause to the total but not
+# yet removed the flag) OVER-counts paused time, which makes a waiter wait
+# longer, never fail open sooner. The order of those two writes is what makes
+# that true; do not swap it.
+#
+# $1 = the semaphore directory; default is the one kx-build-slot uses. Needs
+# $U from kx_cgroup_paths for the fallback, which keeps this fork-free.
+PAUSE_FLAG=""
+PAUSE_TOTAL=""
+kx_pause_paths() {
+  local dir="${1:-${KX_BUILD_SEM_DIR:-${XDG_RUNTIME_DIR:-/run/user/${U:-$(id -u)}}/kx-build-sem}}"
+  PAUSE_FLAG="$dir/paused"
+  PAUSE_TOTAL="$dir/paused-total"
+}
+
+kx_paused() { [ -n "$PAUSE_FLAG" ] && [ -e "$PAUSE_FLAG" ]; }
+
+# Total seconds builds have spent paused, as of $1 (epoch seconds): every
+# finished pause plus the running one. A client takes it once when it starts
+# waiting and again each pass; the difference is the paused time to exclude.
+# Fork-free (`read` builtins). Garbage reads as 0 -- for the running pause that
+# under-counts, but a flag with no readable start can only come from a writer
+# killed between create and write, and kx-builds writes it atomically.
+PAUSED_SECS=0
+kx_paused_secs() {  # now -> PAUSED_SECS
+  local total="" since=""
+  read -r total 2>/dev/null < "$PAUSE_TOTAL" || total=0
+  case "$total" in '' | *[!0-9]*) total=0 ;; esac
+  PAUSED_SECS=$total
+  if kx_paused; then
+    read -r since 2>/dev/null < "$PAUSE_FLAG" || since=""
+    case "$since" in
+      '' | *[!0-9]*) ;;
+      *) [ "$1" -gt "$since" ] && PAUSED_SECS=$(( total + $1 - since )) ;;
+    esac
+  fi
+  return 0
+}
+
+# What a pause freezes: each slice's mj-*.scope build daemons and its WHOLE
+# `transient` parent -- the stall brake's pair (list_brake_targets). The parent,
+# not its per-worktree children: a cgroup is frozen while ANY ancestor is, so one
+# write holds every leaf in it, including leaves created during the pause (a
+# kx-build-slot job placing itself, a governor sweep migrating a worker). Never
+# `fleet`, never claude-*.scope: a pause stops BUILDS, not agents.
+#
+# Freezes every target not already frozen, empty ones included -- an empty
+# `transient` is exactly where the next job will be placed. Results in
+# PF_FROZEN (paths newly frozen) and PF_FAILED (paths whose write was refused).
+# Fork-free: the governor calls it every tick while paused.
+PF_FROZEN=()
+PF_FAILED=()
+kx_pause_freeze_all() {  # pool
+  local sl sc f
+  PF_FROZEN=(); PF_FAILED=()
+  shopt -s nullglob
+  for sl in "$1"/worktrees-*.slice; do
+    for sc in "$sl"/mj-*.scope "$sl/transient"; do
+      [ -e "$sc/cgroup.freeze" ] || continue
+      f=""
+      # `|| [ -n "$f" ]`: a value with no trailing newline (anything a script
+      # wrote with printf, as every writer here does) makes read fail at EOF
+      # while still filling $f.
+      { read -r f || [ -n "$f" ]; } 2>/dev/null < "$sc/cgroup.freeze" || continue
+      [ "$f" = 1 ] && continue
+      if printf '1' > "$sc/cgroup.freeze" 2>/dev/null; then
+        PF_FROZEN+=("$sc")
+      else
+        PF_FAILED+=("$sc")
+      fi
+    done
+  done
+  shopt -u nullglob
+  return 0
+}
+
 # Which worktree a worker belongs to, as a cgroup-safe leaf name: the key of
 # its transient/<worktree> leaf. The cwd is asked first (a jest worker's cwd
 # is the package dir INSIDE its worktree), then the argv (node's script path

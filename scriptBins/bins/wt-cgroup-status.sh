@@ -195,7 +195,16 @@ sem_waiting() {
 sem_line() {
   # RAW published fields, deliberately not re-derived into builds-vs-capacity:
   # the bar does that, and one interpretation is enough to keep correct.
-  local mtime now a e m o t k r h
+  local mtime now a e m o t k r h since
+  # THE MANUAL PAUSE (kx-builds off; contract in cgroup-lib.sh's
+  # kx_pause_paths). First, and beside the state line rather than instead of
+  # it: a pause overrides whatever the controller is publishing.
+  if [ -e "$SEM_DIR/paused" ]; then
+    read -r since 2>/dev/null < "$SEM_DIR/paused" || since=""
+    case "$since" in '' | *[!0-9]*) since=$(date +%s) ;; esac
+    printf '  SEM   %-24s  PAUSED %ss ago by kx-builds off — nothing admitted, builds frozen; kx-builds on resumes\n' \
+      "build semaphore" "$(( $(date +%s) - since ))"
+  fi
   if [ ! -d "$SEM_DIR" ]; then
     printf '  SEM   %-24s  not running (no %s)\n' "build semaphore" "$SEM_DIR"
     return

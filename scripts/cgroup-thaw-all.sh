@@ -40,6 +40,18 @@ if ! . "${CGLIB:-$(dirname "$0")/cgroup-lib.sh}" 2>/dev/null; then
 fi
 
 uid="$(id -u)"
+
+# THE MANUAL PAUSE (kx_pause_paths in cgroup-lib.sh) is the one frozen state
+# this must NOT undo: ExecStopPost runs on every governor restart, so a
+# nixos-rebuild switch mid-pause would otherwise silently resume every build.
+# `kx-builds on` clears the flag first and then runs this, which is how a
+# pause actually ends.
+U="$uid" kx_pause_paths
+if kx_paused; then
+  echo "cgroup-thaw-all: builds are PAUSED (kx-builds off); leaving them frozen. Run 'kx-builds on' to resume."
+  exit 0
+fi
+
 # KX_POOL override exists for the test suite (scripts/cgroup-thaw-all.test.py),
 # same convention as the controller's KX_SEM_POOL.
 pool="${KX_POOL:-/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service/worktrees.slice}"

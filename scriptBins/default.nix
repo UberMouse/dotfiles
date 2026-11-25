@@ -269,6 +269,43 @@ let
     ];
     bashOptions = [ "nounset" ];
   };
+
+  # The documented recovery command for a wedged build ("run cgroup-thaw-all
+  # by hand") -- the script is a service asset under scripts/, so this is
+  # its on-PATH face. CGLIB is pinned to the shared lib's store path here
+  # for the same reason the governor unit pins it in Environment=: this
+  # copy lands in a store bin dir with no cgroup-lib.sh sibling, so the
+  # dirname fallback never resolves and the hand-run recovery command was
+  # warning and using a divergent inline glob copy on every invocation.
+  # Let-bound because kx-builds INVOKES it: `kx-builds on` ends a pause by
+  # clearing the flag and running this.
+  cgroup-thaw-all = sh {
+    name = "cgroup-thaw-all";
+    text = ''
+      CGLIB="''${CGLIB:-${../scripts/cgroup-lib.sh}}"
+      export CGLIB
+    ''
+    + builtins.readFile ../scripts/cgroup-thaw-all.sh;
+    runtimeInputs = [ pkgs.coreutils ];
+    bashOptions = [ "nounset" ];
+  };
+
+  # The manual build pause (kx-builds off|on|status). CGLIB pinned
+  # unconditionally like kx-build-slot's: the pause contract lives in the lib,
+  # and every party honouring it must read the same copy.
+  kx-builds = sh {
+    name = "kx-builds";
+    text = ''
+      CGLIB="${../scripts/cgroup-lib.sh}"
+    ''
+    + builtins.readFile ./bins/kx-builds.sh;
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.util-linux
+      cgroup-thaw-all
+    ];
+    bashOptions = [ "nounset" ];
+  };
 in
 # The lint tripwire reads the opShimCallers literal above; this assert binds
 # it to the generator's consumer list so the two can never disagree.
@@ -401,23 +438,8 @@ assert builtins.all (n: builtins.elem (opTools.${n}.caller or n) opShimCallers) 
     })
     kx-proc-find
     kx-pool-loaded
-    # The documented recovery command for a wedged build ("run cgroup-thaw-all
-    # by hand") -- the script is a service asset under scripts/, so this is
-    # its on-PATH face. CGLIB is pinned to the shared lib's store path here
-    # for the same reason the governor unit pins it in Environment=: this
-    # copy lands in a store bin dir with no cgroup-lib.sh sibling, so the
-    # dirname fallback never resolves and the hand-run recovery command was
-    # warning and using a divergent inline glob copy on every invocation.
-    (sh {
-      name = "cgroup-thaw-all";
-      text = ''
-        CGLIB="''${CGLIB:-${../scripts/cgroup-lib.sh}}"
-        export CGLIB
-      ''
-      + builtins.readFile ../scripts/cgroup-thaw-all.sh;
-      runtimeInputs = [ pkgs.coreutils ];
-      bashOptions = [ "nounset" ];
-    })
+    cgroup-thaw-all
+    kx-builds
     (sh {
       name = "claude-agents";
       runtimeInputs = [

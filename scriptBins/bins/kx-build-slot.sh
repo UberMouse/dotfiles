@@ -144,6 +144,20 @@
 # nothing. Every failure here -- unreadable marker, garbage threshold -- reads
 # as NO priority waiter, so the worst case is the old unordered race.
 #
+# THE MANUAL PAUSE (`kx-builds off`; contract in kx_pause_paths, cgroup-lib.sh).
+# While $SEM_DIR/paused exists nothing is admitted -- builds, browsers and dev
+# servers alike -- and the wait is held at the top of every pass, ahead of the
+# timeout checks, so a pause can never run out into fail-open 3. It also
+# outranks fail-open 1b (no slot files): a controller restarting mid-pause must
+# not be the hole a paused build walks through.
+#
+# PAUSED TIME IS NOT WAITED TIME. A job placed in transient/ (ACCOUNTING HOME,
+# below) is frozen WITH the builds while it waits, so it cannot watch the pause
+# happen -- on thaw its wall clock simply reads the whole pause as waiting, and
+# every queued job would time out on the same pass and run UNGATED. So the
+# clock subtracts the pause ledger (kx_paused_secs) on every read; tick_waited
+# is the only place `waited` is computed.
+#
 # ACCOUNTING HOME (transient/<worktree>). Before anything else, a job started
 # from inside the build pool moves ITSELF into the per-worktree transient leaf
 # of the slice it is in -- the same leaf the governor's sweep_transient would
@@ -256,6 +270,22 @@ case "$timeout_s" in
 esac
 
 SEM_DIR="${KX_BUILD_SEM_DIR:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/kx-build-sem}"
+
+# The shared lib (wt_key and the pool path for ACCOUNTING HOME, the pause
+# contract). Sourced ONCE, here: a second source resets its globals, PAUSE_FLAG
+# among them, which would read as "not paused". CGLIB is pinned to the lib's
+# store path by scriptBins/default.nix; the fallback is the source tree, for
+# the test suite. Unsourceable fails OPEN like everything else here: no
+# placement, and no pause to honour.
+cglib_ok=""
+# shellcheck disable=SC1090,SC1091  # path is env-supplied in production
+if . "${CGLIB:-$(dirname "${BASH_SOURCE[0]}")/../../scripts/cgroup-lib.sh}" 2>/dev/null; then
+  cglib_ok=1
+  kx_pause_paths "$SEM_DIR"
+else
+  kx_paused() { return 1; }
+  kx_paused_secs() { PAUSED_SECS=0; }
+fi
 LOG_DIR="$HOME/.local/state/cgroup-pressure"
 LOG="$LOG_DIR/build-semaphore.log"
 [ -n "$label" ] || label="$(basename "${1:-job}")"
@@ -335,14 +365,10 @@ wait_marker_drop() {
 # ACCOUNTING HOME (see the header). Moves THIS shell ($$ -- the main shell, so
 # every command it later forks, and the job itself, is born in the leaf).
 move_to_transient() {
-  local lib cg="" line rest sl leaf target key
+  local cg="" line rest sl leaf target key
   # A nested gated job inherited its ancestor's placement; nothing to decide.
   [ -z "${KX_BUILD_SLOT_HELD:-}" ] || return 0
-  # CGLIB is pinned to the lib's store path by scriptBins/default.nix; the
-  # fallback is the source tree, for the test suite.
-  lib="${CGLIB:-$(dirname "${BASH_SOURCE[0]}")/../../scripts/cgroup-lib.sh}"
-  # shellcheck disable=SC1090,SC1091  # path is env-supplied in production
-  . "$lib" 2>/dev/null || return 0
+  [ -n "$cglib_ok" ] || return 0
   kx_cgroup_paths 2>/dev/null || return 0
   # The cgroup this shell is in. KX_SELF_CGROUP is the test seam: an absolute
   # directory standing in for /sys/fs/cgroup<path>, so the suite can place a
@@ -409,7 +435,9 @@ _have_slot=0
 for _slot in "$SEM_DIR"/slot.*; do
   if [ -e "$_slot" ]; then _have_slot=1; break; fi
 done
-if [ "$_have_slot" = 0 ]; then
+# ...unless builds are PAUSED (header): the main loop holds a paused job, and
+# by the time the pause ends the controller has published its slots.
+if [ "$_have_slot" = 0 ] && ! kx_paused; then
   exec "$@"
 fi
 
@@ -682,8 +710,37 @@ heartbeat() {
 
 start=$(date +%s)
 waited=0
+kx_paused_secs "$start"
+paused0=$PAUSED_SECS
+
+# THE ONLY PLACE `waited` IS COMPUTED: wall time since start MINUS the time
+# builds spent paused meanwhile (PAUSED TIME IS NOT WAITED TIME, in the header).
+# Sets `now` too, for the callers' heartbeat. Can go briefly negative in the
+# ledger's one race (kx_pause_paths), which only ever delays a timeout.
+tick_waited() {
+  now=$(date +%s)
+  kx_paused_secs "$now"
+  waited=$(( now - start - (PAUSED_SECS - paused0) ))
+}
 
 while :; do
+  # THE MANUAL PAUSE comes first, ahead of every timeout check (header).
+  if kx_paused; then
+    if [ -z "${pause_wait_logged:-}" ]; then
+      pause_wait_logged=1
+      slotlog "PAUSE-WAIT $label builds paused (kx-builds off), waiting for kx-builds on"
+    fi
+    wait_marker_take
+    heartbeat "builds paused"
+    sleep 1
+    continue
+  fi
+  if [ -n "${pause_wait_logged:-}" ]; then
+    pause_wait_logged=""
+    tick_waited
+    slotlog "PAUSE-RESUMED $label builds resumed, ${waited}s waited excluding the pause"
+  fi
+
   # A RESIDENT JOB MAY NOT TAKE THE PROGRESS-FLOOR SLOT. The floor guarantees a
   # free slot whenever no BUILD is running, so that a floored semaphore still
   # makes progress. That slot is free by construction, regardless of memory --
@@ -707,8 +764,7 @@ while :; do
     fi
     wait_marker_take
     heartbeat "load test shut"
-    now=$(date +%s)
-    waited=$((now - start))
+    tick_waited
     if [ "$waited" -ge "$timeout_s" ]; then
       slotlog "TIMEOUT $label waited ${waited}s unhealthy, running UNGATED"
       wait_marker_drop
@@ -748,8 +804,7 @@ while :; do
       slotlog "CAP-WAIT $label at published cap, waiting"
     fi
     wait_marker_take
-    now=$(date +%s)
-    waited=$((now - start))
+    tick_waited
     if [ "$waited" -ge "$timeout_s" ]; then
       slotlog "TIMEOUT $label waited ${waited}s at cap, running UNGATED"
       wait_marker_drop
@@ -769,8 +824,7 @@ while :; do
       slotlog "YIELD $label an interactive job is waiting, leaving it the free slot"
     fi
     wait_marker_take
-    now=$(date +%s)
-    waited=$((now - start))
+    tick_waited
     if [ "$waited" -ge "$timeout_s" ]; then
       slotlog "TIMEOUT $label waited ${waited}s yielding, running UNGATED"
       wait_marker_drop
@@ -829,8 +883,7 @@ while :; do
   # Every slot was busy: this job is now genuinely queued, so say so.
   wait_marker_take
   heartbeat "all slots busy"
-  now=$(date +%s)
-  waited=$((now - start))
+  tick_waited
   if [ "$waited" -ge "$timeout_s" ]; then
     # Fail-open 3.
     slotlog "TIMEOUT $label waited ${waited}s, running UNGATED"
