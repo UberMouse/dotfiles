@@ -20,9 +20,18 @@ let
   # tripwire guards the /home/<user> PATH form; the bare identifier is
   # guarded only by living here once.
   user = "taylorl";
+  # The VMware BRIDGED NIC: the interface the Windows host (and the rest of
+  # the home LAN) reaches this VM on. Firewall openings meant for the host
+  # are scoped to it so they never appear on the work VPN's tun0.
+  lanInterface = "ens33";
 in
 {
-  inherit rootDisk cpuCores user;
+  inherit
+    rootDisk
+    cpuCores
+    user
+    lanInterface
+    ;
   # Kernel name ("sda"), for /sys/class/block lookups at runtime.
   rootDiskName = baseNameOf rootDisk;
 }

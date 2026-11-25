@@ -88,6 +88,9 @@
           # a future second host whose nixosConfiguration differs only here.
           ./work-vm.nix
           ./nixos.nix
+          # Spans both layers (LAN firewall + a user service), so it is a
+          # NixOS module rather than a home.nix import.
+          ./plannotator-lan.nix
           home-manager.nixosModules.home-manager
           {
             home-manager.extraSpecialArgs = { inherit unstable-pkgs; };

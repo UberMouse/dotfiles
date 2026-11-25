@@ -58,6 +58,12 @@ composing, in module order:
 - `memory-policy.nix` — THE memory partition numbers (desktop floor, pool
   ceiling), shared by `nixos.nix` and `cgroups.nix`, with the margin invariant
   enforced as an eval-time assertion. Change the numbers there, nowhere else.
+- `plannotator-lan.nix` — exposes the loopback-only Plannotator Inbox to the
+  Windows host as a dumb TCP pipe on the LAN interface (UNAUTHENTICATED, by
+  choice). Never "improve" it into a Host/Origin-rewriting proxy: the Windows
+  side forwards its own loopback so the Inbox's rebinding/CSRF guards pass
+  unmodified (header file: why; Windows steps in
+  `docs/notes/2026-11-25-plannotator-inbox-from-windows.md`).
 
 **Application modules** (imported by home.nix):
 - `i3.nix`, `zsh.nix`, `neovim.nix`, `scriptBins/` (per-script files under
