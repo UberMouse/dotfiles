@@ -1,4 +1,6 @@
 {
+  config,
+  lib,
   pkgs,
   unstable-pkgs,
   self,
@@ -55,12 +57,43 @@ let
     ];
   };
   oomRe = names: "^(" + builtins.concatStringsSep "|" names + ")$";
-  nohangConf = pkgs.writeText "nohang.conf" (
+  # nohang's PREFER bonuses as GB-equivalents (THE SCALE in nohang.conf):
+  # /proc/<pid>/oom_score = (1000 + per-mille of RAM+swap) * 2/3, so one GB
+  # is worth 2000 / (3 * RAM+swap GB) points. RAM+swap here is MemTotal plus
+  # the zram device sized from it; the by-uuid disk swap partition has no
+  # declared size, so leaving it out makes each point count for slightly more
+  # than its nominal GB (a bonus prefers a little harder) -- the direction
+  # that keeps disposable work first among equals. Tenths of a GB, rounded.
+  nohangSwapG = memory.memTotalG * config.zramSwap.memoryPercent / 100;
+  nohangPreferPts =
+    tenthsG:
+    toString (
+      (tenthsG * 2000 + 15 * (memory.memTotalG + nohangSwapG)) / (30 * (memory.memTotalG + nohangSwapG))
+    );
+  nohangConfText =
     builtins.replaceStrings
-      [ "@protectAppsRe@" "@protectSessionRe@" ]
-      [ (oomRe oomProtect.apps) (oomRe oomProtect.session) ]
-      (builtins.readFile ./nohang/nohang.conf)
-  );
+      [
+        "@protectAppsRe@"
+        "@protectSessionRe@"
+        "@prefer2G@"
+        "@prefer1.5G@"
+        "@prefer1G@"
+      ]
+      [
+        (oomRe oomProtect.apps)
+        (oomRe oomProtect.session)
+        (nohangPreferPts 20)
+        (nohangPreferPts 15)
+        (nohangPreferPts 10)
+      ]
+      (builtins.readFile ./nohang/nohang.conf);
+  # An unsubstituted token reaches nohang as a non-integer badness_adj; fail
+  # the eval instead of the service.
+  nohangConf =
+    assert lib.assertMsg (
+      !(lib.hasInfix "@prefer" nohangConfText)
+    ) "nohang.conf carries a @prefer...@ token nixos.nix does not substitute";
+    pkgs.writeText "nohang.conf" nohangConfText;
 in
 {
   # Bootloader identity (device, hostname) lives in work-vm.nix with the rest

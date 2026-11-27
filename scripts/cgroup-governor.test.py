@@ -497,6 +497,15 @@ out, _ = sh(GOV, 'HEAVY_MB=256; '
                  'heavy_filter; printf "%s" "${HEAVY[*]}"')
 check("heavy_filter: >= HEAVY_MB stays, one byte under is left alone",
       out, "big huge")
+# A dev-server leaf (DEV-SERVER LEAF, cgroup-lib.sh) is never a duty-B
+# candidate however large: rotating it through the cap freezes the server
+# under the tests talking to it and frees nothing, since it never finishes.
+out, _ = sh(GOV, 'HEAVY_MB=256; '
+                 'BS_MEM=(999999999 999999999); '
+                 'BS_PATH=(/p/s/transient/feat-x /p/s/transient/feat-x.server); '
+                 'heavy_filter; printf "%s" "${HEAVY[*]}"')
+check("heavy_filter: a .server leaf is skipped, its worktree's builds are not",
+      out, "/p/s/transient/feat-x")
 
 # cap_plan: the rotated victim window. n=5, maxconc=3 -> 2 victims.
 out, _ = sh(GOV, 'cap_plan 0 3 a b c d e; '
@@ -717,18 +726,28 @@ def top_level_alts(regex):
 # nohang's own parse: a rule is a line STARTING with the key (indented ones are
 # examples inside comments), split on `///`, stripped.
 kill = []
+raw_positive = []
 for ln in NOHANG.read_text().splitlines():
     if not ln.startswith("@BADNESS_ADJ_RE_CMDLINE"):
         continue
     adj, _, pat = ln.partition("@BADNESS_ADJ_RE_CMDLINE")[2].partition("///")
-    if int(adj.strip()) > 0:
+    adj = adj.strip()
+    # Positive bonuses are @prefer<N>G@ tokens nixos.nix converts to points
+    # (THE SCALE in nohang.conf); a bare positive integer is the old, broken
+    # scale and is refused below rather than silently counted.
+    if adj.startswith("@prefer"):
         kill.append(pat.strip())
+    elif int(adj) > 0:
+        raw_positive.append(pat.strip())
 out, _ = sh(GOV, 'printf "%s\\n%s" "$WORKER_RE" "$FREEZE_ONLY_RE"')
 worker_re, freeze_only_re = out.split("\n")
 worker = top_level_alts(worker_re)
 freeze_only = top_level_alts(freeze_only_re)
 check("nohang.conf yields a real kill list (the parse found its rules)",
       len(kill) >= 8, True)
+check("no nohang prefer bonus is a raw integer (one point ~ RAM+swap/666, "
+      "so +300 outweighed the whole machine; use a @prefer<N>G@ tier)",
+      raw_positive, [])
 check("every nohang kill pattern is in WORKER_RE (kill set <= freeze set)",
       [p for p in kill if p not in worker], [])
 check("no FREEZE_ONLY_RE pattern is in nohang's kill list",

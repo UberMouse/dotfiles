@@ -138,10 +138,21 @@ let
   # userSliceMin below) rather than shared with it, so the desktop's 8G floor is
   # not diluted to pay for it; the cost lands on the margin, where it belongs.
   controlPlaneM = 64;
+  # THE DEV-SERVER CAP: memory.high on each `kx-build-slot --resident-self`
+  # job's own leaf (DEV-SERVER CAP in kx-build-slot.sh). Derived, not chosen: no
+  # single dev server may hold more than a third of the pool. Chosen by taylorl
+  # 2026-11-27 after a matai `heft start` reached 5.3G resident + 2.2G swapped
+  # and was the largest thing in a thrashing pool. It is a throttle, not a
+  # kill, so a server that legitimately needs more gets slower, not dead; if
+  # one does, raise the fraction here, never a per-site override.
+  devServerHighG = poolHighG / 3;
 in
 assert
   poolHighG + desktopMinG + userOtherG + marginG <= memTotalG
   || throw "memory-policy: pool MemoryHigh + desktop MemoryMin + user-other + margin must fit under MemTotal";
+assert
+  devServerHighG > 0 && devServerHighG < poolHighG
+  || throw "memory-policy: the dev-server cap must be a real slice of the pool, not zero or all of it";
 assert
   poolMaxG > poolHighG
   || throw "memory-policy: MemoryMax must exceed MemoryHigh or there is no throttle band";
@@ -181,6 +192,7 @@ assert
   controlPlaneMin = "${toString controlPlaneM}M";
   poolHigh = "${toString poolHighG}G";
   poolMax = "${toString poolMaxG}G";
+  devServerHigh = "${toString devServerHighG}G";
   # Raw integers, for consumers that DERIVE from the policy instead of
   # restating it: cgroups.nix computes the semaphore's KX_SEM_CEIL from
   # poolHighG, and hands memTotalG to the governor to cross-check against

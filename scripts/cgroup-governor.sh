@@ -1339,6 +1339,9 @@ heavy_filter() {  # (reads BS_MEM/BS_PATH) -> HEAVY
   local k
   HEAVY=()
   for (( k = 0; k < ${#BS_PATH[@]}; k++ )); do
+    # A dev-server leaf never finishes, so rotating it buys no throughput and
+    # freezes it under the tests talking to it (DEV-SERVER LEAF, cgroup-lib.sh).
+    case "${BS_PATH[$k]}" in *"$KX_SERVER_LEAF_SUFFIX") continue ;; esac
     [ "${BS_MEM[$k]}" -ge $(( HEAVY_MB * 1024 * 1024 )) ] && HEAVY+=("${BS_PATH[$k]}")
   done
   return 0

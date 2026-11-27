@@ -66,6 +66,20 @@ kx_cgroup_paths() {
 # `transient/*/` matches directories only (the parent's cgroup.* files are
 # not children); the trailing slash is stripped so paths compare equal to the
 # ones sweep_transient writes.
+#
+# DEV-SERVER LEAF (2026-11-27). A `kx-build-slot --resident-self` job -- a dev
+# server, which serves rather than returns -- lives in
+# transient/<worktree>.server, a SIBLING of that worktree's build leaf: cgroup
+# v2's no-internal-process rule forbids a child under a leaf holding pids, and
+# the server needs a leaf of its own to carry its own memory.high (DEV-SERVER
+# CAP in kx-build-slot). `transient/*/` above already covers it, so the manual
+# pause and thaw-all treat it like any leaf, and the stall brake still takes it
+# with the whole parent. The one consumer that must tell it apart is the
+# governor's duty B (heavy_filter): rotating a server through the concurrency
+# cap buys nothing, since it never finishes, and freezes it under the very
+# tests talking to it. wt_key's charset admits dots, so a worktree literally
+# named `<x>.server` would share the shape -- accepted, none exists.
+KX_SERVER_LEAF_SUFFIX=".server"
 FREEZE_TARGETS=()
 kx_freeze_targets() {
   FREEZE_TARGETS=( "$1"/mj-*.scope "$1"/transient "$1"/transient/*/ )

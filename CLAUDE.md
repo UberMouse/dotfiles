@@ -428,6 +428,22 @@ Traps when diagnosing it:
   would time out on the same pass and run UNGATED. Tests:
   `scripts/kx-builds.test.py` plus section 16 of `kx-build-slot.test.py`.
 
+- **The semaphore cannot shrink a running job, so dev servers carry their own
+  cap.** Admission is its only lever; a `--resident-self` dev server is
+  admitted once and then runs for hours. Since 2026-11-27 it lands in
+  its own `<worktree>.server` leaf beside the worktree's transient leaf, with
+  `memory.high` = memory-policy.nix's
+  `devServerHighG` (DEV-SERVER CAP in `kx-build-slot.sh`), and duty B skips
+  that leaf (`KX_SERVER_LEAF_SUFFIX`, cgroup-lib.sh). A server near its cap
+  is SLOW, not broken; it is reclaiming its own cold heap.
+- **nohang bonuses are GB-equivalents, never raw points.** This kernel's
+  `oom_score` is `(1000 + per-mille of RAM+swap) * 2/3`, so an empty process
+  scores 666 and the whole machine spans ~666 points. The old raw +300 for
+  `--headless` outweighed all of RAM: nohang killed 35 MB browsers every
+  15-60 s, freeing nothing, beside a 7.5G `heft start`. Tiers are tokens
+  converted in nixos.nix (THE SCALE in `nohang/nohang.conf`); a raw positive
+  integer fails `cgroup-governor.test.py`.
+
 Three files have to agree on residency — `kx-build-slot.sh` (keeper + marker),
 `packages/playwright-cli/package.nix` (`--resident-probe`; its build ASSERTS
 the probe's cliDaemon.js path still exists so a playwright bump can't silently

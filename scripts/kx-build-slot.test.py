@@ -844,7 +844,7 @@ WTDIR.mkdir(parents=True)
 (AGENTS / "fleet").mkdir(parents=True)
 
 
-def placed(cg, *cmd, cwd=WTDIR, sem=None, nested=False):
+def placed(cg, *cmd, cwd=WTDIR, sem=None, nested=False, flags=(), extra=None):
     """Run kx-build-slot as a job sitting in cgroup `cg`; the child prints its
     PARENT's pid, which is the wrapper on the gated path. On the fail-open
     path the wrapper EXECs the child and $PPID is the test runner instead, so
@@ -853,10 +853,12 @@ def placed(cg, *cmd, cwd=WTDIR, sem=None, nested=False):
     env.update(KX_POOL=str(CGP), KX_SELF_CGROUP=str(cg), HOME=str(HOME),
                KX_BUILD_SEM_DIR=str(sem or BASE / "nope"))
     env.pop("KX_BUILD_SLOT_HELD", None)
+    env.pop("KX_DEV_SERVER_HIGH", None)
+    env.update(extra or {})
     if nested:
         env["KX_BUILD_SLOT_HELD"] = "1"
     return subprocess.run(
-        ["bash", "-o", "nounset", str(SLOT), "--timeout", "5", "--",
+        ["bash", "-o", "nounset", str(SLOT), "--timeout", "5", *flags, "--",
          *(cmd or ("bash", "-c", 'echo "$PPID"; pwd -P'))],
         env=env, capture_output=True, text=True, cwd=cwd,
     )
@@ -933,6 +935,46 @@ check("a refused move still runs the job, status intact",
 lt = log_text()
 check("...and says so in the log, naming where its memory went",
       "CGROUP-MOVE-FAILED" in lt and "worktrees-agents.slice/fleet" in lt, True)
+
+# DEV-SERVER CAP. A --resident-self job lands in a SIBLING leaf
+# transient/<worktree>.server carrying its own memory.high, so a server that
+# grows for hours throttles itself instead of the whole pool.
+SRV = AGENTS / "transient" / "feat-x.server"
+reset_pool()
+log_text()
+p = placed(AGENTS / "fleet", "sh", "-c", "echo ran", sem=SEM,
+           flags=("--resident-self", "--label", "srv"),
+           extra={"KX_DEV_SERVER_HIGH": "5G"})
+check("a dev server joins transient/<worktree>.server, not the build leaf",
+      (p.stdout.strip(), len(procs(SRV)), procs(AGENTS / "transient" / "feat-x")),
+      ("ran", 1, []))
+check("...with memory.high set on that leaf",
+      (SRV / "memory.high").read_text().strip(), "5G")
+check("...and the cap is logged once, naming the leaf",
+      log_text().count("DEV-SERVER srv in worktrees-agents.slice/transient/feat-x.server memory.high=5G"), 1)
+
+reset_pool()
+placed(AGENTS / "fleet", "true", sem=SEM, flags=("--label", "b"),
+       extra={"KX_DEV_SERVER_HIGH": "5G"})
+check("a plain build ignores the cap and keeps the worktree's build leaf",
+      (len(procs(AGENTS / "transient" / "feat-x")), SRV.exists()), (1, False))
+
+reset_pool()
+log_text()
+placed(AGENTS / "fleet", "true", flags=("--resident-self",))
+check("no configured cap (source run, no pinned default) writes no memory.high",
+      (len(procs(SRV)), (SRV / "memory.high").exists(), log_text()), (1, False, ""))
+
+reset_pool()
+(SRV / "memory.high").mkdir(parents=True)
+log_text()
+p = placed(AGENTS / "fleet", "sh", "-c", "echo ran", sem=SEM,
+           flags=("--resident-self", "--label", "srv"),
+           extra={"KX_DEV_SERVER_HIGH": "5G"})
+check("a refused cap still runs the server, in its leaf",
+      (p.stdout.strip(), len(procs(SRV))), ("ran", 1))
+check("...and says it is running uncapped",
+      "DEV-SERVER-CAP-FAILED" in log_text(), True)
 
 # 16. THE MANUAL PAUSE (kx-builds off; contract in cgroup-lib.sh's
 #     kx_pause_paths, the command's own suite in kx-builds.test.py). Every job

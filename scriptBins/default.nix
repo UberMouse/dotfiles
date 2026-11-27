@@ -424,8 +424,11 @@ assert builtins.all (n: builtins.elem (opTools.${n}.caller or n) opShimCallers) 
     # use for it.
     (sh {
       name = "kx-build-slot";
+      # KX_DEV_SERVER_HIGH_DEFAULT: the policy's dev-server cap, pinned like
+      # CGLIB (DEV-SERVER CAP in the script); KX_DEV_SERVER_HIGH overrides it.
       text = ''
         CGLIB="${../scripts/cgroup-lib.sh}"
+        KX_DEV_SERVER_HIGH_DEFAULT="${(import ../memory-policy.nix).devServerHigh}"
       ''
       + builtins.readFile ./bins/kx-build-slot.sh;
       # No gawk: --help extraction is pure bash now, in line with the script's

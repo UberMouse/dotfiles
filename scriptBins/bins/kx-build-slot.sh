@@ -184,6 +184,21 @@
 # the pool -- a terminal, CI, another host -- it is a no-op. EVERY failure is
 # fail-open: the job runs where it is, with its memory charged where it would
 # have been anyway, and a failed write says so in the log.
+#
+# DEV-SERVER CAP (2026-11-27). The semaphore gates ADMISSION; it has no lever
+# on a job that is already running, and a --resident-self job runs for hours.
+# Caught live: a matai `heft start` (NODE_OPTIONS=--max-old-space-size=8192)
+# admitted once, then grown to 5.3G resident + 2.2G swapped over an hour, the
+# largest thing in a pool thrashing at memory PSI full 36-75% while `allowed`
+# sat at 2 unable to touch it. So a --resident-self job lands in its own
+# sibling leaf, transient/<worktree>.server (KX_SERVER_LEAF_SUFFIX in
+# cgroup-lib.sh, which says why a sibling and who else reads the shape), with
+# memory.high set to KX_DEV_SERVER_HIGH -- default pinned at build time from
+# memory-policy.nix's devServerHighG; `max` opts out. memory.high, not max:
+# the server is throttled and reclaimed (its cold heap to zram) rather than
+# OOM-killed, so it gets slower instead of dying, and the cost of its growth
+# lands on IT instead of on every build and agent in the pool. The flag V8
+# runs with is NOT this cap -- a heap limit above it is reclaim, not an error.
 
 label=""
 timeout_s="${KX_BUILD_SLOT_TIMEOUT:-600}"
@@ -362,6 +377,20 @@ wait_marker_drop() {
   wait_fd=""
 }
 
+# DEV-SERVER CAP (see the header). Written AFTER the move, every time: a second
+# server for the same worktree shares the leaf and the cap, and rewriting a
+# value the leaf already holds is a no-op. Fail-open like every placement step.
+cap_server_leaf() {
+  local high="${KX_DEV_SERVER_HIGH:-${KX_DEV_SERVER_HIGH_DEFAULT:-}}"
+  [ -n "$high" ] || return 0
+  if printf '%s\n' "$high" > "$1/memory.high" 2>/dev/null; then
+    slotlog "DEV-SERVER $label in ${1#"$POOL"/} memory.high=$high"
+  else
+    slotlog "DEV-SERVER-CAP-FAILED $label cannot set memory.high=$high on ${1#"$POOL"/} - running uncapped"
+  fi
+  return 0
+}
+
 # ACCOUNTING HOME (see the header). Moves THIS shell ($$ -- the main shell, so
 # every command it later forks, and the job itself, is born in the leaf).
 move_to_transient() {
@@ -392,13 +421,17 @@ move_to_transient() {
   key=$(wt_key "$$" "$*" && printf '%s' "$WT_KEY") || return 0
   [ -n "$key" ] || return 0
   target="$POOL/$sl/transient/$key"
+  # A dev server gets its own sibling leaf (DEV-SERVER CAP in the header).
+  [ -z "$resident_self" ] || target="$target$KX_SERVER_LEAF_SUFFIX"
   # Twice: the governor prunes unpopulated leaves, so one can vanish between
   # this mkdir and the write. A second miss is not a race any more.
   local _
   for _ in 1 2; do
-    mkdir -p "$target" 2>/dev/null \
-      && printf '%s\n' "$$" > "$target/cgroup.procs" 2>/dev/null \
-      && return 0
+    if mkdir -p "$target" 2>/dev/null \
+      && printf '%s\n' "$$" > "$target/cgroup.procs" 2>/dev/null; then
+      [ -z "$resident_self" ] || cap_server_leaf "$target"
+      return 0
+    fi
   done
   slotlog "CGROUP-MOVE-FAILED $label cannot join ${target#"$POOL"/} - running in $sl/$leaf, its memory charged there"
   return 0
