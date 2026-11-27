@@ -63,7 +63,11 @@ composing, in module order:
   choice). Never "improve" it into a Host/Origin-rewriting proxy: the Windows
   side forwards its own loopback so the Inbox's rebinding/CSRF guards pass
   unmodified (header file: why; Windows steps in
-  `docs/notes/2026-11-25-plannotator-inbox-from-windows.md`).
+  `docs/notes/2026-11-25-plannotator-inbox-from-windows.md`). It also holds
+  the boot start's drop-in. `plannotator-inbox.service` itself is
+  PLANNOTATOR'S (written and re-synced on every Inbox start while Scheduled
+  threads is on, deleted while off), so never declare that unit in
+  home-manager: only the `.service.d/` drop-in is ours.
 
 **Application modules** (imported by home.nix):
 - `i3.nix`, `zsh.nix`, `neovim.nix`, `scriptBins/` (per-script files under

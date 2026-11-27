@@ -25,7 +25,20 @@
 # plannotator server, not just the Inbox), so it is read from the Inbox's own
 # registry on EVERY connection: a restart onto a different port needs nothing
 # here.
-{ pkgs, ... }:
+#
+# STARTING THE INBOX AT BOOT is Plannotator's own unit, not ours: turning on
+# Scheduled threads (`inboxScheduledThreads` in ~/.plannotator/config.json)
+# makes it write and enable ~/.config/systemd/user/plannotator-inbox.service,
+# and EVERY Inbox start re-syncs that file -- rewriting it (atomic rename) while
+# the switch is on, deleting it while off. So home-manager must never own that
+# path: a symlink there is replaced or removed on the Inbox's next start. What
+# we own is a DROP-IN, a path Plannotator never touches, fixing the unit's one
+# defect: ExecStart names the exact store path of whichever plannotator wrote
+# it, so after a bump the boot start runs the old version until a GC deletes it
+# and the start fails. The drop-in points it at this flake's plannotator
+# instead. With Scheduled threads off the unit is gone and the drop-in is inert
+# -- the Inbox then starts only on demand (any agent's Inbox call).
+{ pkgs, unstable-pkgs, ... }:
 let
   facts = import ./host-facts.nix;
   # Not 43443: the Inbox itself usually holds 127.0.0.1:43443, and a wildcard
@@ -47,13 +60,25 @@ in
 {
   networking.firewall.interfaces.${facts.lanInterface}.allowedTCPPorts = [ lanPort ];
 
-  home-manager.users.${facts.user}.systemd.user.services.plannotator-lan = {
-    Unit.Description = "Plannotator Inbox forwarder for the Windows host (LAN :${toString lanPort})";
-    Service = {
-      ExecStart = "${pkgs.socat}/bin/socat TCP-LISTEN:${toString lanPort},fork,reuseaddr EXEC:${connect}/bin/plannotator-lan-connect";
-      Restart = "always";
-      RestartSec = 5;
+  home-manager.users.${facts.user} = {
+    # The same derivation home.nix installs, so the boot start runs the version
+    # on PATH. Environment= (the data dir) is left to the base unit.
+    xdg.configFile."systemd/user/plannotator-inbox.service.d/nix.conf".text = ''
+      [Service]
+      ExecStart=
+      ExecStart=${unstable-pkgs.plannotator}/bin/plannotator inbox --no-open
+      Restart=on-failure
+      RestartSec=5
+    '';
+
+    systemd.user.services.plannotator-lan = {
+      Unit.Description = "Plannotator Inbox forwarder for the Windows host (LAN :${toString lanPort})";
+      Service = {
+        ExecStart = "${pkgs.socat}/bin/socat TCP-LISTEN:${toString lanPort},fork,reuseaddr EXEC:${connect}/bin/plannotator-lan-connect";
+        Restart = "always";
+        RestartSec = 5;
+      };
+      Install.WantedBy = [ "default.target" ];
     };
-    Install.WantedBy = [ "default.target" ];
   };
 }
