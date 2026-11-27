@@ -464,6 +464,16 @@ assert builtins.all (n: builtins.elem (opTools.${n}.caller or n) opShimCallers) 
       ];
       bashOptions = [ "nounset" ];
     })
+    # Claude Code's statusLine command (~/.claude/settings.json): ccstatusline
+    # behind a 30 s per-session cache. Header: why, and what is never cached.
+    (sh {
+      name = "ccstatusline-cached";
+      runtimeInputs = [
+        pkgs.coreutils
+        unstable-pkgs.ccstatusline
+      ];
+      bashOptions = [ "nounset" ];
+    })
     claude-agents-reattach
 
     op-cached-daemon
