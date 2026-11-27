@@ -16,6 +16,12 @@ let
   # file's header for why these must never be restated inline.
   facts = import ./host-facts.nix;
 
+  # The CPU partition: the top `desktopCores` CPUs are kept free of the pool
+  # (worktrees.slice AllowedCPUs), and the pool's quota is the rest. One
+  # number, so the quota and the cpuset cannot disagree about the split.
+  desktopCores = 4;
+  poolCores = facts.cpuCores - desktopCores;
+
   # Append-forever logs in the forensic state dir get size-capped at service
   # start (Restart=always means this runs on every reboot/deploy): 10 MiB,
   # then one rotated generation, which the tmpfiles age rule below eventually
@@ -54,11 +60,31 @@ in
       Documentation = "file:.claude/hooks/worktree-setup.sh";
     };
     Slice = {
-      # Hard CPU ceiling on the whole subtree: all but 4 cores, derived from
-      # host-facts.nix. Leaves the OS, editor, and browser their cores no
-      # matter how many worktrees are building at once.
+      # Hard CPU ceiling on the whole subtree: all but `desktopCores`, derived
+      # from host-facts.nix. This is a BANDWIDTH cap (cpu.max), and on its own
+      # it reserves no core for anybody: the pool may run on every CPU until
+      # the period's quota is spent, so a saturated pool still has 3-4
+      # runnable threads queued on the very core Xorg wakes up on.
       CPUAccounting = true;
-      CPUQuota = "${toString ((facts.cpuCores - 4) * 100)}%";
+      CPUQuota = "${toString (poolCores * 100)}%";
+
+      # ...so the RESERVATION is a cpuset: the pool may only be scheduled on
+      # the low `poolCores` CPUs, and the top `desktopCores` never carry a
+      # build or agent thread. Nothing else is pinned -- the desktop, nix-daemon
+      # and the control plane keep all CPUs, and since every vCPU shares one
+      # L3 the wakeup path finds the idle reserved cores on its own. Measured
+      # 2026-11-27, alternating 20 s windows at equal pool load (pool at its
+      # quota, machine 75-85% busy): Xorg/i3 run-queue wait per wakeup
+      # 2701 -> 148, 3429 -> 325 and 293 -> 38 us (8-20x), session scope cpu
+      # PSI full 23.2% -> 1.4% in the worst round, for ~1-2 cores of pool
+      # throughput. The weights below (and the session scope's in nixos.nix)
+      # had already been tuned and left the desktop at 7 ms per wakeup: weight
+      # decides who gets THROUGHPUT, not who gets the core NOW. Needs `cpuset`
+      # delegated to user@.service (nixos.nix), or systemd drops this silently.
+      # CPUQuota stays alongside: on exactly poolCores CPUs it can no longer
+      # bind, but build-semaphore-controller's CpuMeter reads the pool's CPU
+      # budget from cpu.max.
+      AllowedCPUs = "0-${toString (poolCores - 1)}";
 
       # ...and below the quota, YIELD to everything outside the pool. The quota
       # is a fixed ceiling: it reserves cores whether or not anything wants

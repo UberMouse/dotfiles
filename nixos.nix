@@ -507,6 +507,12 @@ in
   systemd.services."user@".serviceConfig = {
     MemoryAccounting = true;
     MemoryMin = memory.controlPlaneMin;
+    # Add `cpuset` to the user manager's delegation (upstream default: pids
+    # memory cpu) so worktrees.slice's AllowedCPUs in cgroups.nix -- the core
+    # reservation that keeps the build pool off the desktop's CPUs -- can take
+    # effect at all. Without it the user manager has no cpuset controller and
+    # ignores AllowedCPUs without a word.
+    Delegate = "pids memory cpu cpuset";
   };
 
   # The graphical session lives in a TRANSIENT session-<N>.scope (system-owned,
