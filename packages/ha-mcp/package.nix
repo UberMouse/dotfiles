@@ -6,9 +6,11 @@
 #   - `excludeNewer` freezes the TRANSITIVE resolution to what existed at that
 #     UTC instant, so a dependency release can't change what runs between bumps. This
 #     thing holds an admin token for the house -- nothing in it floats.
-# The interpreter is nixpkgs' python313 with uv's own downloads disabled: a
+# The interpreter is nixpkgs' python314 with uv's own downloads disabled: a
 # uv-managed CPython is a generic-linux binary that NixOS can't be relied on
-# to run. Verified 2026-10-02 that the native wheels (pydantic_core) load
+# to run. It tracks ha-mcp's `requires_python`: 9.3.0 dropped 3.13, which the
+# weekly smoke test caught as an unsatisfiable resolve (the build passes
+# regardless). Verified 2026-11-30 that the native wheels (pydantic_core) load
 # under it and the server answers initialize + tools/list over stdio.
 #
 # The token/URL are NOT handled here -- the op-cached wrapper in
@@ -16,18 +18,18 @@
 {
   writeShellApplication,
   uv,
-  python313,
+  python314,
 }:
 let
-  version = "9.2.0";
-  excludeNewer = "2026-11-15T20:42:07Z";
+  version = "9.3.0";
+  excludeNewer = "2026-11-29T20:43:55Z";
 in
 (writeShellApplication {
   name = "ha-mcp";
   runtimeInputs = [ uv ];
   text = ''
     export UV_PYTHON_DOWNLOADS=never
-    exec uvx --python ${python313}/bin/python3 --exclude-newer ${excludeNewer} \
+    exec uvx --python ${python314}/bin/python3 --exclude-newer ${excludeNewer} \
       --from ha-mcp==${version} ha-mcp "$@"
   '';
 }).overrideAttrs

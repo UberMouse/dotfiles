@@ -70,10 +70,6 @@ viewer, not our patched one. The in-app Guide view is ours.
 
 ## Current patches
 
-- `0001` un-holds the Inbox's Code review and Shape switches (#2588's
-  context notes are gated on Code review). Upstream deletes `switchesHeld`
-  at 0.29, so when this patch stops applying, check the switches show
-  without it and delete the patch rather than rebasing it.
 - `0002` turns on upstream's `fitFileHeights` in the review app's Guide
   view (#2643): each file's box as tall as its diff, not a 620px scroller.
   Upstream may adopt it or replace the 620px cap; check on rebase.

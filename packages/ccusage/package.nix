@@ -10,11 +10,11 @@
 # package list in scriptBins/default.nix).
 stdenvNoCC.mkDerivation (finalAttrs: {
   pname = "ccusage";
-  version = "20.0.51";
+  version = "20.1.2";
 
   src = fetchzip {
     url = "https://registry.npmjs.org/@ccusage/ccusage-linux-x64/-/ccusage-linux-x64-${finalAttrs.version}.tgz";
-    hash = "sha256-maWlzrnkGRTPPQwcuWCDAg73v5XknL14QZh0mkO3PGc=";
+    hash = "sha256-R0kXSmQAUNQKW8X0wmbXs+A4E3rja50A6cwSrngMUbk=";
   };
 
   dontBuild = true;

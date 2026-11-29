@@ -78,7 +78,7 @@ let
       # derivation may not reference.
       dontFixup = true;
 
-      outputHash = "sha256-xxrSvAXY3NjjoEG2yedv0AHaVlrpa68/9jbrbe0ldNE=";
+      outputHash = "sha256-9JlQLWFuUzZy5/NqfpmUEvWX2mA72L1AzdrApNr8d+A=";
       outputHashMode = "recursive";
     };
 
@@ -140,13 +140,13 @@ stdenvNoCC.mkDerivation (
   withNodeModules
   // {
     pname = "plannotator";
-    version = "0.29.2";
+    version = "0.29.8";
 
     src = fetchFromGitHub {
       owner = "backnotprop";
       repo = "plannotator";
       tag = "v${finalAttrs.version}";
-      hash = "sha256-uaMZmwH7bbIxSuiW2pi1MJvvmF6zhR0NwR0EEiN2DiU=";
+      hash = "sha256-G+3RDkaRGp0zAjM29zCOLVYgU+7UlEv5hTiBHy20xx8=";
     };
 
     # Our customisations: plain `git format-patch` output against the pinned
